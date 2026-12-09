@@ -4,6 +4,9 @@ import os
 import shutil
 from pathlib import Path
 
+from starlette.middleware import Middleware
+from starlette.middleware.base import BaseHTTPMiddleware
+
 from nbp.config import find_free_port, load_google_api_key_from_file, load_openai_api_key_from_file
 from nbp.ui import create_gradio_app
 
@@ -39,6 +42,16 @@ def patch_gradio_node_lookup() -> None:
         print(f"[banana startup] failed to patch Gradio node lookup: {exc}")
 
 
+class SvgDownloadMiddleware(BaseHTTPMiddleware):
+    async def dispatch(self, request, call_next):
+        response = await call_next(request)
+        if "/file=" in request.url.path and response.headers.get("content-type", "").startswith("image/svg+xml"):
+            disposition = response.headers.get("content-disposition", "inline")
+            response.headers["content-disposition"] = disposition.replace("inline", "attachment", 1)
+            response.headers["content-security-policy"] = "sandbox; default-src 'none'"
+        return response
+
+
 def main() -> None:
     app_root = Path(__file__).resolve().parent
     os.chdir(app_root)
@@ -59,6 +72,7 @@ def main() -> None:
         server_name="127.0.0.1",
         server_port=port,
         allowed_paths=allowed_paths,
+        app_kwargs={"middleware": [Middleware(SvgDownloadMiddleware)]},
         blocked_paths=[str((app_root / name).resolve()) for name in (
             "OPENAI_API_KEY.txt", "GOOGLE_CLOUD_API_KEY.txt", "GOOGLE_CLOUD_API_KEY.json", "service_account.json",
         )],

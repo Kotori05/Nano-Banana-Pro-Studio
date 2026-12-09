@@ -5,7 +5,7 @@
   <a href="README.en-US.md">English</a>
 </p>
 
-一个基于 **Gradio** 和 **Google GenAI SDK** 的本地 Gemini 图像生成工作台，重点支持 `gemini-3-pro-image-preview`、多图参考、PNG 参数读写、Markdown 记录导出和内置智能队列。
+一个基于 **Gradio** 和 **Google GenAI SDK** 的本地图像生成工作台，支持 Nano Banana 3、`gemini-3-pro-image-preview`、多图参考、PNG 参数读写、Markdown 记录导出和内置智能队列。
 
 现已支持 OpenAI GPT Image 文生图与参考图编辑，主页面和智能队列均可使用。
 
@@ -17,7 +17,7 @@
 
 - **Gemini 图像模型支持**：支持 `gemini-3-pro-image-preview`、`gemini-2.5-flash-image` 等图像模型。
 - **Nano Banana 2 系列**：支持 `gemini-3.1-flash-image`（2 正式版）、`gemini-nano-banana-2.1`（2.1）、`gemini-3.1-flash-lite-image`（2 Lite），并保留 2 的预览版；也支持 `gemini-3-pro-image`（Pro 正式版）。主页面和队列共用模型列表与图像调用配置。
-- **OpenAI 图像模型支持**：支持 `gpt-image-2`、`gpt-image-2.5-flare` 和 `gpt-image-2.5-sunburst`；Flare 侧重日常生成速度，Sunburst 侧重编辑精度。
+- **OpenAI 图像模型**包括 `gpt-image-2`、`gpt-image-2.5-flare`、`gpt-image-2.5-sunburst`、`gpt-image-2.6-flare` 和 `gpt-image-2.6-sunburst`。Flare 侧重日常生成速度，Sunburst 侧重编辑精度。
 - **完整参数控制**：支持模型、宽高比、图片尺寸、Google Search、temperature、top_p、top_k、max_output_tokens、System Instruction 等参数。
 - **多图参考输入**：主页面和智能队列均支持多次拖拽追加参考图，并可单独清空待发送图片。
 - **参数预设与上次参数回读**：可保存常用参数预设，也可读取最近一次成功生成使用的参数和可读取到的参考图路径。
@@ -72,18 +72,18 @@ pip install gradio==5.23.2 google-genai==1.53.0 gradio-client protobuf google-ap
 2. 在项目根目录创建 `GOOGLE_CLOUD_API_KEY.txt`。
 3. 将 API Key 以纯文本写入文件，不要包含引号。
 
-也可以在页面中的 API Key 输入框临时填写，或通过环境变量 `GOOGLE_CLOUD_API_KEY` 提供。
+也可以在页面中的 API Key 输入框临时填写，或通过环境变量 `GOOGLE_CLOUD_API_KEY` 提供。Nano Banana 3 也识别 `GEMINI_API_KEY` 和 `GOOGLE_API_KEY`。使用 Gemini Developer API 时走 `v1beta`，使用 Vertex AI 时走 `global` 区域的 `v1`。
 
 ### OpenAI API Key
 
 在页面顶部的 **OpenAI API Key（主页面 / 智能队列共用）** 输入框填写密钥，然后选择 GPT Image 模型。也可通过环境变量 `OPENAI_API_KEY` 或根目录的 `OPENAI_API_KEY.txt` 提供纯文本密钥。优先级为页面填写 > 环境变量 > 文件；无需 Google 认证，也无需安装额外 SDK。
 
-- 无参考图时调用 `/v1/images/generations`，有参考图或对话历史图片时调用 `/v1/images/edits`。最多 16 张参考图，连续修改会携带此前生成的图片。
+- 无参考图时调用 `/v1/images/generations`，有参考图或对话历史图片时调用 `/v1/images/edits`。单次编辑沿用 16 张图片的上限，包含上传的参考图和连续修改时带入的历史生成图。
 - `1K / 2K / 4K` 分别按目标最大边 `1024 / 2048 / 3840` 换算，必要时调整以满足总像素范围；实际请求尺寸显示在界面中。例如 `16:9 + 4K` 为 `3840x2160`，`1:1 + 4K` 为 `2880x2880`。宽高比限 `1:3` 至 `3:1`，不支持长条图选项。超过 `2560x1440` 的尺寸为实验支持。
 - 质量使用 API 默认的 `auto`。System Instruction 会合并到提示词；Google Search、temperature、top_p、top_k、max_output_tokens 仅对 Gemini 生效。
 - 密钥不写入预设、PNG、上次参数或 Markdown 记录。队列任务使用提交时填写的 OpenAI Key；留空时使用环境变量 / 本地密钥文件。
 
-模型与接口依据 [OpenAI 官方图像文档](https://developers.openai.com/api/docs/guides/image-generation)。截至 2026-10-27，官方模型目录中较新图像模型为 GPT Image 2.5 Flare / Sunburst；`chatgpt-image-latest` 已标记弃用，未加入默认列表。
+默认模型列表包含 GPT Image 2.6 Flare / Sunburst。有关模型与接口，请参阅 [OpenAI 官方图像文档](https://developers.openai.com/api/docs/guides/image-generation)。`chatgpt-image-latest` 已标记弃用，未加入默认列表。
 
 ## 启动
 
@@ -94,6 +94,20 @@ python launch.py
 ```
 
 程序会自动切换到 `launch.py` 所在目录，并创建 `outputs/`、`exports/`、`plugins/` 等目录。旧的 `nano_banana_pro.py` 不再作为兼容启动入口维护。
+
+## Nano Banana 3
+
+在主页面或智能队列选择 `gemini-nano-banana-3`，再选择任务和输出设置。
+
+- **常规生成**支持 `1K / 2K / 4K / 8K`、自动宽高比（根据参考图）或预设比例、透明 RGBA 背景，以及 `MINIMAL / MEDIUM / HIGH` 推理级别。网页搜索和图片搜索仅在常规生成中可用，可分别开启。
+- **图像和视频参考**可用于常规生成。使用 Gemini Developer API 时，较大的参考文件通过 Files API 上传，请求结束后清理。主页面的对话式编辑会带入历史生成图，可直接发送后续提示继续修改。
+- **自定义尺寸**可在 Vertex AI 的常规生成任务中输入 `宽x高`（例如 `1920x1080`）。总像素数须在 `512×512` 至 `2048×2048` 之间，宽高比须在 `1:8` 至 `8:1` 之间，由输入的尺寸决定。
+- **遮罩编辑**按顺序上传底图和与底图像素尺寸相同的黑白 PNG 遮罩。白色为编辑区域，输出保留底图尺寸。
+- **超分辨率**使用静态图片作为输入，可输出 `2K / 4K / 8K`。`8K` 要求至少 2K 级源图。主页面未上传图片时，可使用对话中最近一次生成的位图。
+- **分层 SVG**使用单轮生成，可下载返回的 SVG，并查看返回的 PNG 预览。生成的 PNG 支持写入参数元数据。
+- **PNG 图层拆分与密集感知**可从单张源图生成 PNG 图层、对象分割、密集分割图、深度图或表面法线图。
+
+模型能力与请求格式见 Google 官方的 [Nano Banana 3 模型文档](https://aistudio.google.com/docs/models/gemini-nano-banana-3)和[图像生成指南](https://aistudio.google.com/docs/image-generation?generate-content=true)。
 
 ## 使用说明
 

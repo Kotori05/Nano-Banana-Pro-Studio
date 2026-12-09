@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import mimetypes
 import os
 import re
+import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
 
 from PIL import Image
 
+from .config import NANO_BANANA_3_MODEL
 from .params import GenerationParams, params_to_webui_text
 
 
@@ -52,6 +55,25 @@ def append_md(md_path: str | Path, text: str) -> None:
         handle.write(text if text.endswith("\n") else text + "\n")
 
 
+def _export_media(src: str, dest_dir: Path, stem: str, *, preserve_raster: bool = False) -> str:
+    suffix = Path(src).suffix.lower()
+    mime, _ = mimetypes.guess_type(src)
+    if preserve_raster or suffix == ".svg" or (mime or "").startswith("video/"):
+        name = stem + suffix
+        shutil.copyfile(src, dest_dir / name)
+    else:
+        name = stem + ".jpg"
+        save_as_jpg_under_1mb(src, str(dest_dir / name))
+    return f"images/{name}"
+
+
+def _markdown_media(rel: str) -> str:
+    mime, _ = mimetypes.guess_type(rel)
+    if (mime or "").startswith("image/") and Path(rel).suffix.lower() != ".svg":
+        return f"![]({rel})"
+    return f"[{Path(rel).name}]({rel})"
+
+
 def log_turn_to_md(
     session_dir: str,
     user_text: str,
@@ -65,29 +87,29 @@ def log_turn_to_md(
     images_dir = Path(session_dir) / "images"
     md_path = Path(session_dir) / "chat.md"
 
+    preserve_raster = params is not None and params.model_name == NANO_BANANA_3_MODEL
+
     def convert_many(paths: list[str], prefix: str) -> list[str]:
         rels = []
         for src in paths or []:
             if not src or not os.path.exists(src):
                 continue
-            name = f"{datetime.now().strftime('%H%M%S')}_{uuid.uuid4().hex[:6]}_{prefix}.jpg"
-            dst = images_dir / name
-            save_as_jpg_under_1mb(src, str(dst))
-            rels.append(f"images/{name}")
+            stem = f"{datetime.now().strftime('%H%M%S')}_{uuid.uuid4().hex[:6]}_{prefix}"
+            rels.append(_export_media(src, images_dir, stem, preserve_raster=preserve_raster))
         return rels
 
     block = ["\n---\n", f"## Turn @ {datetime.now().isoformat(timespec='seconds')}\n", "### User\n"]
     if user_text:
         block.append(user_text.strip() + "\n")
     for rel in convert_many(user_image_paths, "u"):
-        block.append(f"\n![]({rel})\n")
+        block.append(f"\n{_markdown_media(rel)}\n")
     block.append("\n### Assistant\n")
     if assistant_text:
         block.append(assistant_text.strip() + "\n")
     if params:
         block.append("\n```text\n" + params_to_webui_text(params) + "\n```\n")
     for rel in convert_many(assistant_image_paths, "a"):
-        block.append(f"\n![]({rel})\n")
+        block.append(f"\n{_markdown_media(rel)}\n")
     append_md(md_path, "\n".join(block))
     return session_dir
 
@@ -148,8 +170,12 @@ def log_queue_group_to_md(group: dict, out_dir: str = "exports") -> str:
         item_params = item.get("params")
         if isinstance(item_params, GenerationParams):
             block.append("```text\n" + params_to_webui_text(item_params) + "\n```\n")
-        for image in item.get("images", []):
-            block.append(f"![]({str(image).replace(os.sep, '/')})\n")
+        for index, image in enumerate(item.get("images", []), start=1):
+            if not Path(image).is_file():
+                continue
+            stem = f"item_{item.get('index', 0) + 1}_{index:02}"
+            rel = _export_media(str(image), Path(session_dir) / "images", stem, preserve_raster=True)
+            block.append(_markdown_media(rel) + "\n")
     append_md(md_path, "\n".join(block))
     return session_dir
 
