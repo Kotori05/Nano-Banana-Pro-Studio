@@ -14,9 +14,20 @@ OPENAI_IMAGE_MODELS = [
     "gpt-image-2",
     "gpt-image-2.5-flare",
     "gpt-image-2.5-sunburst",
+    "gpt-image-2.6-flare",
+    "gpt-image-2.6-sunburst",
 ]
 
 NANO_BANANA_2_LITE_MODEL = "gemini-3.1-flash-lite-image"
+NANO_BANANA_3_MODEL = "gemini-nano-banana-3"
+NANO_BANANA_3_ASPECT_AUTO = "自动（根据参考图）"
+NANO_BANANA_3_IMAGE_SIZES = ["1K", "2K", "4K", "8K"]
+NANO_BANANA_3_TASKS = (
+    "GENERATE", "MASK_EDIT", "UPSCALE", "SVG_LAYERING", "LAYERS", "SEGMENT",
+    "DENSE_SEGMENT", "DEPTH", "NORMALS",
+)
+NANO_BANANA_3_BACKGROUNDS = ("AUTO", "TRANSPARENT", "OPAQUE")
+NANO_BANANA_3_THINKING_LEVELS = ("MINIMAL", "MEDIUM", "HIGH")
 
 # Keep the UI and request routing on the same image model catalogue.
 GEMINI_IMAGE_MODELS = [
@@ -27,9 +38,11 @@ GEMINI_IMAGE_MODELS = [
     "gemini-3.1-flash-image",
     NANO_BANANA_2_LITE_MODEL,
     "gemini-3-pro-image",
+    NANO_BANANA_3_MODEL,
 ]
 
 MODEL_LABELS = {
+    NANO_BANANA_3_MODEL: "Nano Banana 3 · gemini-nano-banana-3",
     "gemini-nano-banana-2.1": "Nano Banana 2.1 · gemini-nano-banana-2.1",
     "gemini-3.1-flash-image": "Nano Banana 2 · gemini-3.1-flash-image",
     "gemini-3.1-flash-image-preview": "Nano Banana 2（预览版）· gemini-3.1-flash-image-preview",

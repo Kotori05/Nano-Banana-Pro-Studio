@@ -1,17 +1,23 @@
 from __future__ import annotations
 
+import json
 import mimetypes
 import os
 import threading
-import time
+from contextlib import nullcontext
 from pathlib import Path
 from pprint import pprint
 from typing import Any
+from uuid import uuid4
 
 from google import genai
 from google.genai import types
 
-from .config import GEMINI_IMAGE_MODELS, NANO_BANANA_2_LITE_MODEL
+from .config import GEMINI_IMAGE_MODELS, NANO_BANANA_2_LITE_MODEL, NANO_BANANA_3_MODEL
+from .nano_banana_3 import (
+    LOSSLESS_TASKS, build_nano_banana_config, developer_files, generate_lossless_interaction,
+    grounding_links, nano_banana_current_content, nano_banana_media_part,
+)
 from .params import GenerationParams, save_last_params, ui_aspect_to_vertex
 from .openai_images import call_openai_images, is_openai_image_model
 from .png_metadata import save_png_with_parameters
@@ -54,6 +60,8 @@ class GenerationService:
         history_messages: list[dict[str, Any]] | None = None,
         user_images: list[str] | None = None,
         openai_api_key: str = "",
+        *,
+        response_content: dict[str, Any] | None = None,
     ) -> tuple[str, list[str]]:
         semaphore = self._semaphore
         with self._lock:
@@ -65,6 +73,10 @@ class GenerationService:
         try:
             if is_openai_image_model(params.model_name):
                 return call_openai_images(openai_api_key, params, history_messages or [], user_images or [])
+            if response_content is not None and params.model_name == NANO_BANANA_3_MODEL:
+                return call_gemini_vertex(
+                    api_key, params, history_messages or [], user_images or [], response_content=response_content,
+                )
             return call_gemini_vertex(api_key, params, history_messages or [], user_images or [])
         finally:
             semaphore.release()
@@ -89,6 +101,8 @@ def create_client(explicit_key: str | None = None, project: str | None = None, l
 
 def build_generate_config(params: GenerationParams, want_image: bool, want_thinking: bool) -> types.GenerateContentConfig:
     params = GenerationParams.from_dict(params.public_dict())
+    if params.model_name == NANO_BANANA_3_MODEL:
+        return build_nano_banana_config(params)
     safety_settings = [
         types.SafetySetting(category="HARM_CATEGORY_HATE_SPEECH", threshold="OFF"),
         types.SafetySetting(category="HARM_CATEGORY_DANGEROUS_CONTENT", threshold="OFF"),
@@ -165,13 +179,20 @@ def _debug_print_recv(response: Any) -> None:
     print("=" * 80 + "\n")
 
 
-def _content_from_message(message: dict[str, Any]) -> types.Content | None:
+def _content_from_message(message: dict[str, Any], *, nano_banana_3: bool = False) -> types.Content | None:
+    if nano_banana_3 and message.get("gemini_content"):
+        return types.Content.model_validate(message["gemini_content"])
     parts = []
     if message.get("text"):
         parts.append(types.Part.from_text(text=message["text"]))
-    for image in message.get("images", []) or []:
+    images = message.get("images", []) or []
+    if message.get("nano_banana_task") == "MASK_EDIT":
+        images = images[:1] + images[2:]
+    for image in images:
+        if Path(image).suffix.lower() == ".svg":
+            continue
         try:
-            parts.append(file_to_image_part(image))
+            parts.append(nano_banana_media_part(image) if nano_banana_3 else file_to_image_part(image))
         except Exception as exc:
             print(f"[WARN] Skipped history image {image}: {exc}")
     if not parts:
@@ -185,77 +206,128 @@ def call_gemini_vertex(
     params: GenerationParams,
     history_messages: list[dict[str, Any]],
     user_images: list[str],
+    *,
+    response_content: dict[str, Any] | None = None,
 ) -> tuple[str, list[str]]:
     params = GenerationParams.from_dict(params.public_dict())
-    client = create_client(api_key, location="global")
-    want_image = params.model_name in IMAGE_MODELS
+    nano_banana_3 = params.model_name == NANO_BANANA_3_MODEL
+    if nano_banana_3:
+        api_key = (api_key or "").strip() or next((
+            key for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_API_KEY")
+            if (key := os.environ.get(name, "").strip())
+        ), "")
     contents: list[types.Content] = []
-    for message in history_messages or []:
-        content = _content_from_message(message)
-        if content:
-            contents.append(content)
+    if not nano_banana_3 or params.nano_banana_task == "GENERATE":
+        for message in history_messages or []:
+            content = _content_from_message(message, nano_banana_3=nano_banana_3)
+            if content:
+                contents.append(content)
 
-    current_parts = []
-    # Image models accept instructions in the user prompt; contents roles are user/model.
-    if want_image and params.system_instruction.strip():
-        current_parts.append(types.Part.from_text(text=params.system_instruction.strip()))
-    if params.prompt:
-        current_parts.append(types.Part.from_text(text=params.prompt))
-    for image in user_images or []:
-        try:
-            current_parts.append(file_to_image_part(image))
-        except Exception as exc:
-            print(f"[WARN] Skipped input image {image}: {exc}")
-    if current_parts:
-        contents.append(types.Content(role="user", parts=current_parts))
+    if nano_banana_3:
+        if params.nano_banana_task == "UPSCALE" and not user_images:
+            recent = next((message for message in reversed(history_messages) if message.get("role") == "model" and message.get("images")), {})
+            user_images = [path for path in recent.get("images", []) if Path(path).suffix.lower() != ".svg"]
+        current = nano_banana_current_content(params, user_images)
+        contents.append(current)
+    else:
+        current_parts = []
+        # Image models accept instructions in the user prompt; contents roles are user/model.
+        if params.model_name in IMAGE_MODELS and params.system_instruction.strip():
+            current_parts.append(types.Part.from_text(text=params.system_instruction.strip()))
+        if params.prompt:
+            current_parts.append(types.Part.from_text(text=params.prompt))
+        for image in user_images or []:
+            try:
+                current_parts.append(file_to_image_part(image))
+            except Exception as exc:
+                print(f"[WARN] Skipped input image {image}: {exc}")
+        if current_parts:
+            contents.append(types.Content(role="user", parts=current_parts))
 
-    want_thinking = "thinking" in params.model_name.lower() or "3.1-pro" in params.model_name or "3-flash" in params.model_name
-    generate_config = build_generate_config(params, want_image=want_image, want_thinking=want_thinking)
-    _debug_print_send(params.model_name, params, user_images, generate_config)
-
+    client = create_client(api_key, location="global")
+    api_version = "v1" if getattr(client, "vertexai", False) is True else "v1beta"
+    upload_context = developer_files(client, contents) if nano_banana_3 and api_version == "v1beta" else nullcontext(contents)
     try:
-        response = client.models.generate_content(
-            model=params.model_name,
-            contents=contents if len(contents) > 1 else (contents[0] if contents else params.prompt),
-            config=generate_config,
-        )
+        with upload_context as request_contents:
+            if nano_banana_3 and api_version == "v1beta" and params.nano_banana_task in LOSSLESS_TASKS:
+                response = generate_lossless_interaction(api_key, params, request_contents[-1])
+            else:
+                if nano_banana_3:
+                    generate_config = build_nano_banana_config(params, request_contents[-1], api_version=api_version)
+                else:
+                    want_thinking = "thinking" in params.model_name.lower() or "3.1-pro" in params.model_name or "3-flash" in params.model_name
+                    generate_config = build_generate_config(params, want_image=params.model_name in IMAGE_MODELS, want_thinking=want_thinking)
+                    _debug_print_send(params.model_name, params, user_images, generate_config)
+                content = request_contents if len(request_contents) > 1 else (request_contents[0] if request_contents else params.prompt)
+                response = client.models.generate_content(model=params.model_name, contents=content, config=generate_config)
+    except ValueError:
+        raise
     except Exception as exc:
         raise RuntimeError(f"Gemini request failed: {exc}") from exc
+    finally:
+        if isinstance(client, genai.Client):
+            client.close()
 
-    _debug_print_recv(response)
+    links = []
+    if nano_banana_3:
+        raw_response = getattr(response, "sdk_http_response", None)
+        if raw_response is not None and isinstance(raw_response.body, (str, bytes)):
+            payload = json.loads(raw_response.body)
+            links = grounding_links(payload)
+            response = types.GenerateContentResponse.model_validate(payload)
+    else:
+        _debug_print_recv(response)
     text_chunks: list[str] = []
     generated_images: list[str] = []
 
     if not getattr(response, "candidates", None):
-        feedback = getattr(response, "prompt_feedback", "No feedback")
-        return f"Model returned no candidates. Feedback: {feedback}", []
+        feedback = getattr(response, "prompt_feedback", None)
+        message = f"Model returned no candidates. Feedback: {feedback}"
+        if nano_banana_3:
+            raise RuntimeError(message)
+        return message, []
 
     first_candidate = response.candidates[0]
     finish_reason = getattr(first_candidate, "finish_reason", "UNKNOWN")
+    finish_reason = getattr(finish_reason, "value", finish_reason)
 
-    response_parts = getattr(response, "parts", None)
-    if not response_parts:
-        content = getattr(first_candidate, "content", None)
-        response_parts = getattr(content, "parts", []) if content is not None else []
+    candidate_content = getattr(first_candidate, "content", None)
+    response_parts = getattr(candidate_content, "parts", None) or getattr(response, "parts", None) or []
+    out_dir = Path("outputs")
+    file_prefix = f"{params.model_name}_{uuid4().hex}"
+    history_parts = []
 
-    for part in response_parts or []:
+    for index, part in enumerate(response_parts, start=1):
         if getattr(part, "thought", None):
+            if response_content is not None and nano_banana_3 and getattr(part, "thought_signature", None):
+                history_parts.append(part)
             continue
+        inline_data = getattr(part, "inline_data", None)
+        svg = nano_banana_3 and getattr(inline_data, "mime_type", None) == "image/svg+xml"
+        if (
+            response_content is not None and nano_banana_3
+            and not (api_version == "v1beta" and params.nano_banana_task in LOSSLESS_TASKS)
+            and isinstance(part, types.Part) and not svg
+        ):
+            history_parts.append(part)
         if getattr(part, "text", None):
             text_chunks.append(part.text)
-            continue
-        as_image = getattr(part, "as_image", None)
-        if callable(as_image):
-            image = as_image()
-            if image is None:
-                continue
-            out_dir = Path("outputs")
+        if svg and inline_data.data:
             out_dir.mkdir(exist_ok=True)
-            out_path = out_dir / f"{params.model_name}_{int(time.time() * 1000)}.png"
-            save_png_with_parameters(image, out_path, params, params.save_png_parameters)
+            out_path = out_dir / f"{file_prefix}_{index:02}.svg"
+            out_path.write_bytes(inline_data.data)
             generated_images.append(str(out_path))
+        elif callable(getattr(part, "as_image", None)):
+            image = part.as_image()
+            if image is not None:
+                out_path = out_dir / f"{file_prefix}_{index:02}.png"
+                save_png_with_parameters(image, out_path, params, params.save_png_parameters)
+                generated_images.append(str(out_path))
 
     final_text = "\n".join(chunk.strip() for chunk in text_chunks if chunk.strip())
+    if nano_banana_3 and not generated_images:
+        detail = final_text or f"Finish reason: {finish_reason}"
+        raise RuntimeError(f"Gemini 未返回图像。{detail}")
     if not final_text and not generated_images:
         if "SAFETY" in str(finish_reason):
             return f"Content was blocked by safety policy. Finish reason: {finish_reason}", []
@@ -264,5 +336,9 @@ def call_gemini_vertex(
         return "API returned STOP with empty content.", []
     if not final_text and generated_images:
         final_text = "Image generated."
+    if links:
+        final_text += "\n\n**搜索来源**\n" + "\n".join(f"- {link}" for link in links)
+    if response_content is not None and history_parts:
+        response_content.update(types.Content(role="model", parts=history_parts).model_dump(exclude_none=True))
     save_last_params(params)
     return final_text, generated_images
