@@ -1,8 +1,8 @@
-import gradio as gr
 from PIL import Image
 import tempfile
 import os
 import time
+from uuid import uuid4
 
 def process_sprite_sheet(image, rows, cols, duration, loop):
     """
@@ -11,18 +11,24 @@ def process_sprite_sheet(image, rows, cols, duration, loop):
     """
     if image is None:
         return None
+    rows = int(rows)
+    cols = int(cols)
+    if rows < 1 or cols < 1:
+        raise ValueError("行数和列数必须为大于等于 1 的整数。")
     
     # 防止 duration 为空或 0 导致报错
     if not duration or duration <= 0:
         duration = 100
     
     img_width, img_height = image.size
-    frame_width = img_width // int(cols)
-    frame_height = img_height // int(rows)
+    frame_width = img_width // cols
+    frame_height = img_height // rows
+    if frame_width < 1 or frame_height < 1:
+        raise ValueError(f"图片尺寸 {img_width}×{img_height} 太小，无法按 {rows}×{cols} 切分。")
     
     frames = []
-    for r in range(int(rows)):
-        for c in range(int(cols)):
+    for r in range(rows):
+        for c in range(cols):
             left = c * frame_width
             top = r * frame_height
             right = left + frame_width
@@ -38,7 +44,7 @@ def process_sprite_sheet(image, rows, cols, duration, loop):
     
     # 2. 生成带时间戳的文件名 (避免覆盖)
     timestamp = int(time.time())
-    filename = f"sprite_{timestamp}.gif"
+    filename = f"sprite_{timestamp}_{uuid4().hex[:6]}.gif"
     out_path = os.path.join(output_dir, filename)
     
     # 3. 保存
@@ -57,6 +63,7 @@ def process_sprite_sheet(image, rows, cols, duration, loop):
 
 def sync_duration_from_fps(fps):
     """根据 FPS 计算 帧间隔(ms)"""
+    import gradio as gr
     if not fps or fps <= 0:
         return gr.update() # 不更新
     # 1秒 = 1000ms
@@ -65,6 +72,7 @@ def sync_duration_from_fps(fps):
 
 def sync_fps_from_duration(duration):
     """根据 帧间隔(ms) 计算 FPS"""
+    import gradio as gr
     if not duration or duration <= 0:
         return gr.update() # 不更新
     new_fps = round(1000 / duration, 2)
@@ -76,6 +84,7 @@ def create_tab():
     """
     插件入口函数
     """
+    import gradio as gr
     with gr.Tab("🎞️ 精灵图转 GIF"):
         gr.Markdown("### 👾 Sprite Sheet to GIF Converter")
         

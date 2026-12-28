@@ -35,6 +35,9 @@ class GeminiImagesTests(unittest.TestCase):
         original_cwd = Path.cwd()
         os.chdir(temp.name)
         self.addCleanup(os.chdir, original_cwd)
+        env_patch = patch.dict(os.environ, {"BANANA_STUDIO_STATE_DIR": str(Path(temp.name) / "state")})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         buffer = io.BytesIO()
         Image.new("RGB", (32, 32), "yellow").save(buffer, format="PNG")
         self.image_bytes = buffer.getvalue()
@@ -96,8 +99,13 @@ class GeminiImagesTests(unittest.TestCase):
         self.assertFalse(normalized.enable_search)
         self.assertEqual(normalized.max_output_tokens, 4096)
         queue = QueueService(GenerationService())
+        with self.assertRaisesRegex(ValueError, "第 1 项 image_size='4K' 不适用于 gemini-3.1-flash-lite-image"):
+            queue.submit_group("banana", [], 2, "Parameters Only", params,
+                               {"image_size": "4K,2K"}, "google-test-key")
+        self.assertEqual(queue._groups, [], "invalid explicit array must not create a paid group")
+        # A valid shared value is still accepted and normalized as before.
         queue.submit_group("banana", [], 2, "Parameters Only", params,
-                           {"image_size": "4K,2K", "enable_search": "1", "max_output_tokens": "8192"}, "google-test-key")
+                           {"image_size": "1K", "enable_search": "1", "max_output_tokens": "8192"}, "google-test-key")
         group = queue._groups[0]
         for item in group["items"]:
             queue._run_item(group, item)

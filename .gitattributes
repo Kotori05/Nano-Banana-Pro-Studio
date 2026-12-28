@@ -1,0 +1,6 @@
+# Keep development notes and machine-specific paths out of public git archives.
+/docs/FOLLOW-UP*.md export-ignore
+/docs/WORKSPACE-LAYOUT.md export-ignore
+/PNG-STORAGE.md export-ignore
+/.gitattributes export-ignore
+/.gitignore export-ignore

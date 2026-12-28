@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import mimetypes
+import os
 import time
 from base64 import b64decode, b64encode
 from contextlib import contextmanager
@@ -15,7 +16,8 @@ from google.genai import types
 from PIL import Image, ImageOps
 
 from .config import NANO_BANANA_3_ASPECT_AUTO
-from .params import GenerationParams, aspect_key
+from .diagnostics import event
+from .params import GenerationParams, aspect_key, is_custom_size
 
 
 LOSSLESS_TASKS = frozenset({"LAYERS", "DENSE_SEGMENT", "DEPTH", "NORMALS"})
@@ -43,6 +45,26 @@ _VIDEO_MIME_TYPES = {
     ".avi": "video/avi", ".flv": "video/x-flv", ".webm": "video/webm", ".wmv": "video/wmv",
     ".3gp": "video/3gpp",
 }
+
+
+def google_api_key(explicit: str = "") -> str:
+    return (explicit or "").strip() or next((
+        key for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_API_KEY")
+        if (key := os.environ.get(name, "").strip())
+    ), "")
+
+
+def background_limit(params: GenerationParams, paths: list[str]) -> str:
+    """Only use Interactions when the adapter can encode the entire request."""
+    if params.enable_search or params.nano_banana_search_images:
+        return "NB3 Background 不支持网页搜索或图片搜索，请关闭搜索或切回自动模式。"
+    if params.nano_banana_task != "GENERATE" and params.nano_banana_task not in PROMPT_TASKS:
+        return f"NB3 Background 不支持 {params.nano_banana_task}，请切回自动模式。"
+    if is_custom_size(params.image_size):
+        return "NB3 Background 不支持自定义尺寸，请使用 Vertex AI 即时生成。"
+    if any(Path(path).suffix.lower() in _VIDEO_MIME_TYPES for path in paths):
+        return "NB3 Background 不支持视频，请切回自动模式。"
+    return ""
 
 
 def nano_banana_media_part(path: str, *, allow_video: bool = True) -> types.Part:
@@ -203,11 +225,14 @@ def _mask_wire_contents(content: types.Content) -> list[dict[str, Any]]:
     return [{"role": "user", "parts": parts}]
 
 
-def generate_lossless_interaction(api_key: str, params: GenerationParams, content: types.Content) -> types.GenerateContentResponse:
-    # Developer generateContent may return JPEG for opaque outputs. Interactions
-    # can request native PNG for layer backgrounds and pixel-aligned RGB maps.
+def build_interaction_body(params: GenerationParams, content: types.Content, *, background: bool = False) -> dict[str, Any]:
+    if background and (reason := background_limit(params, [])):
+        raise ValueError(reason)
     inputs = []
     for part in content.parts or []:
+        media = part.inline_data or part.file_data
+        if media and not (media.mime_type or "").startswith("image/"):
+            raise ValueError("Interactions 仅支持静态图片附件，请使用即时生成。")
         if part.text:
             inputs.append({"type": "text", "text": part.text})
         elif part.inline_data:
@@ -223,15 +248,38 @@ def generate_lossless_interaction(api_key: str, params: GenerationParams, conten
     body = {
         "model": params.model_name,
         "input": inputs,
-        "store": False,
+        "store": bool(background),
         "response_modalities": ["text", "image"],
         "response_format": output_format,
         "generation_config": {"thinking_level": params.nano_banana_thinking.lower()},
     }
+    if background:
+        # Interactions background requires stateful storage for polling. It is
+        # deliberately not silently downgraded when unavailable.
+        body.update({"background": True})
+        body.pop("stream", None)
+    return body
+
+
+def generate_lossless_interaction(api_key: str, params: GenerationParams, content: types.Content) -> types.GenerateContentResponse:
+    # Developer generateContent may return JPEG for opaque outputs. Interactions
+    # can request native PNG for layer backgrounds and pixel-aligned RGB maps.
+    body = build_interaction_body(params, content)
+    output_format = body["response_format"]
     headers = {"x-goog-api-key": api_key, "Api-Revision": "2026-05-20"}
     url = "https://generativelanguage.googleapis.com/v1beta/interactions"
+    event('SEND', api='interactions', version='v1beta', revision=headers['Api-Revision'],
+          task=params.nano_banana_task, config=body['generation_config'], response_format=output_format,
+          text=[item['text'] for item in body['input'] if item['type'] == 'text'],
+          media_count=sum(item['type'] == 'image' for item in body['input']),
+          inline_bytes=sum(len(p.inline_data.data) for p in content.parts if p.inline_data))
     with requests.post(url, headers=headers, json=body, timeout=(15, 600)) as response:
         payload = response.json()
+        event('RECV', status=response.status_code, response_id=payload.get('id'),
+              state=payload.get('status'), usage=payload.get('usage'),
+              reported_mime_types=[item.get('mime_type') for step in payload.get('steps') or []
+                                   if step.get('type') == 'model_output'
+                                   for item in step.get('content') or [] if item.get('type') == 'image'])
         if not response.ok or payload.get("error"):
             error = payload.get("error") or {}
             detail = str(error.get("message") if isinstance(error, dict) else error or response.reason)
@@ -239,6 +287,20 @@ def generate_lossless_interaction(api_key: str, params: GenerationParams, conten
                 detail = detail.replace(api_key, "[REDACTED]")
             raise RuntimeError(f"Interactions API HTTP {response.status_code}: {detail}")
 
+    return interaction_payload_to_response(body, api_key, payload, 200)
+
+
+def interaction_payload_to_response(
+    body: dict[str, Any], api_key: str, payload: dict[str, Any], status_code: int = 200,
+) -> types.GenerateContentResponse:
+    inputs = body["input"]
+    output_format = body["response_format"]
+    if status_code >= 400 or payload.get("error"):
+        error = payload.get("error") or {}
+        detail = str(error.get("message") if isinstance(error, dict) else error or "request failed")
+        if api_key:
+            detail = detail.replace(api_key, "[REDACTED]")
+        raise RuntimeError(f"Interactions API HTTP {status_code}: {detail}")
     parts = []
     for step in payload.get("steps") or []:
         if step.get("type") != "model_output":
@@ -247,7 +309,10 @@ def generate_lossless_interaction(api_key: str, params: GenerationParams, conten
             if item.get("type") == "text" and item.get("text"):
                 parts.append(types.Part.from_text(text=item["text"]))
             elif item.get("type") == "image" and item.get("data"):
-                parts.append(types.Part.from_bytes(data=b64decode(item["data"]), mime_type=item.get("mime_type") or "image/png"))
+                # Preserve what the provider actually reported. Missing MIME is
+                # distinct from a confirmed PNG, even if we requested PNG.
+                blob = types.Blob(data=b64decode(item["data"]), mime_type=item.get("mime_type"))
+                parts.append(types.Part(inline_data=blob))
     candidate = types.Candidate(content=types.Content(role="model", parts=parts), finish_reason="STOP")
     return types.GenerateContentResponse(candidates=[candidate])
 
@@ -291,13 +356,18 @@ def build_nano_banana_config(
         image_config["aspectRatio"] = aspect_key(params.aspect_ratio)
     if task != "UPSCALE":
         image_config["background"] = params.nano_banana_background
-    if api_version == "v1" and task != "SVG_LAYERING":
-        image_config["imageOutputOptions"] = {"mimeType": "image/png"}
     if task in {"UPSCALE", "SVG_LAYERING"}:
         image_config["task"] = task
     # google-genai 1.53 drops newer ImageConfig and Part fields from typed requests.
     # HttpOptions serializes this fragment directly using the public REST field names.
     extra_body: dict[str, Any] = {"generationConfig": {"imageConfig": image_config}}
+    # Vertex and the Developer API use different wire fields. Keep sizing and
+    # task settings in imageConfig: responseFormat.image lacks an 8K size enum.
+    # For SVG_LAYERING this configures the raster preview, retaining the SVG task.
+    if api_version == "v1":
+        image_config["imageOutputOptions"] = {"mimeType": "image/png"}
+    else:
+        extra_body["generationConfig"]["responseFormat"] = {"image": {"mimeType": "IMAGE_PNG"}}
     if task != "UPSCALE":
         extra_body["generationConfig"]["thinkingConfig"] = {"thinkingLevel": params.nano_banana_thinking}
     if task == "GENERATE" and (params.enable_search or params.nano_banana_search_images):

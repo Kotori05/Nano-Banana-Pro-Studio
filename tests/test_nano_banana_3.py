@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import ssl
 import tempfile
 import unittest
 from base64 import b64encode, urlsafe_b64decode
@@ -50,6 +51,7 @@ class NanoBanana3Tests(unittest.TestCase):
         os.chdir(temp.name)
 
         self.requests = []
+        self.transport_failures = []
         self.png_data = png_bytes(Image.new("RGBA", (32, 24), (17, 83, 201, 129)))
         self.response_body = candidate_response(inline_part(self.png_data))
         self.status_code = 200
@@ -71,6 +73,20 @@ class NanoBanana3Tests(unittest.TestCase):
 
     def handle_request(self, request):
         self.requests.append(request)
+        config = json.loads(request.content)["generationConfig"]
+        if request.url.host == "generativelanguage.googleapis.com":
+            self.assertEqual(config["responseFormat"], {"image": {"mimeType": "IMAGE_PNG"}})
+            self.assertNotIn("imageOutputOptions", config["imageConfig"])
+        else:
+            self.assertEqual(request.url.host, "aiplatform.googleapis.com")
+            self.assertNotIn("responseFormat", config)
+            self.assertEqual(config["imageConfig"]["imageOutputOptions"], {"mimeType": "image/png"})
+        self.assertEqual(config["responseModalities"], ["TEXT", "IMAGE"])
+        self.assertNotIn("responseMimeType", config)
+        self.assertNotIn("outputMimeType", config["imageConfig"])
+        if self.transport_failures:
+            failure, cause = self.transport_failures.pop(0)
+            raise failure from cause
         return httpx.Response(self.status_code, json=self.response_body)
 
     def request_body(self, index=-1):
@@ -280,6 +296,50 @@ class NanoBanana3Tests(unittest.TestCase):
             "imageSize": "1920x1080", "background": "AUTO", "imageOutputOptions": {"mimeType": "image/png"},
         })
 
+    def test_vertex_svg_requests_png_preview_and_keeps_vector(self):
+        from google.oauth2.credentials import Credentials
+
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg"/>'
+        self.response_body = candidate_response(inline_part(svg, "image/svg+xml"), inline_part(self.png_data))
+        http_client = httpx.Client(transport=httpx.MockTransport(self.handle_request), trust_env=False)
+        self.addCleanup(http_client.close)
+        client = genai.Client(
+            vertexai=True, project="studio-test", location="global", credentials=Credentials(token=FAKE_API_KEY),
+            http_options=types.HttpOptions(httpx_client=http_client),
+        )
+        self.addCleanup(client.close)
+        with patch("nbp.generation.create_client", return_value=client):
+            _, paths = self.service.generate(FAKE_API_KEY, params(prompt="Poster", nano_banana_task="SVG_LAYERING"))
+        image_config = self.request_body()["generationConfig"]["imageConfig"]
+        self.assertEqual(image_config["task"], "SVG_LAYERING")
+        self.assertEqual(image_config["imageOutputOptions"], {"mimeType": "image/png"})
+        self.assertEqual(Path(paths[0]).read_bytes(), svg)
+        with Image.open(paths[1]) as preview:
+            self.assertEqual(preview.format, "PNG")
+
+    def test_interactions_preserves_missing_and_non_png_response_mime(self):
+        from nbp.nano_banana_3 import generate_lossless_interaction
+
+        source = types.Content(role="user", parts=[types.Part.from_bytes(data=self.png_data, mime_type="image/png")])
+        jpeg = io.BytesIO()
+        Image.new("RGB", (16, 16)).save(jpeg, format="JPEG")
+        blocks = [
+            {"type": "image", "data": b64encode(self.png_data).decode("ascii")},
+            {"type": "image", "data": b64encode(jpeg.getvalue()).decode("ascii"), "mime_type": "image/jpeg"},
+        ]
+        with patch("nbp.nano_banana_3.requests.post") as post, patch("nbp.nano_banana_3.event") as log:
+            response = post.return_value.__enter__.return_value
+            response.ok = True
+            response.json.return_value = {"steps": [{"type": "model_output", "content": blocks}]}
+            result = generate_lossless_interaction(FAKE_API_KEY, params(nano_banana_task="LAYERS").normalize(), source)
+        self.assertEqual(post.call_args.kwargs["json"]["response_format"]["mime_type"], "image/png")
+        self.assertEqual(log.call_args.kwargs["reported_mime_types"], [None, "image/jpeg"])
+        first, second = result.candidates[0].content.parts
+        self.assertIsNone(first.inline_data.mime_type)
+        self.assertEqual(first.inline_data.data, self.png_data)
+        self.assertEqual(second.inline_data.mime_type, "image/jpeg")
+        self.assertEqual(second.inline_data.data, jpeg.getvalue())
+
     def test_developer_dense_map_requests_native_png_through_interactions(self):
         Path("source.png").write_bytes(self.png_data)
         with patch("nbp.nano_banana_3.requests.post") as post:
@@ -322,6 +382,57 @@ class NanoBanana3Tests(unittest.TestCase):
         self.assertEqual(saved_params.nano_banana_task, "SVG_LAYERING")
         raster, = response_content["parts"]
         self.assertEqual(raster["inline_data"]["data"], self.png_data)
+
+    def test_console_reports_request_and_response_without_media_or_secrets(self):
+        from contextlib import redirect_stdout
+
+        self.response_body['usageMetadata'] = {'totalTokenCount': 2345}
+        self.response_body['candidates'][0]['content']['parts'][0]['thoughtSignature'] = b64encode(b'sensitive signature').decode()
+        with redirect_stdout(io.StringIO()) as output:
+            self.service.generate(FAKE_API_KEY, params(prompt='test ' + FAKE_API_KEY, image_size='8K'))
+        text = output.getvalue()
+        for expected in ('[SEND]', '[RECV]', '[SAVED]', '8K', '2345', 'elapsed_s', 'STOP'):
+            self.assertIn(expected, text)
+        for secret in (FAKE_API_KEY, 'sensitive signature', b64encode(self.png_data).decode()):
+            self.assertNotIn(secret, text)
+
+    def test_tls_handshake_eof_retries_once(self):
+        self.transport_failures.append((
+            httpx.ConnectError("EOF occurred in violation of protocol (_ssl.c:997)"), ssl.SSLEOFError(),
+        ))
+        with patch("nbp.generation.time.sleep") as backoff:
+            _, paths = self.service.generate(FAKE_API_KEY, params(prompt="A yellow leaf"))
+        backoff.assert_called_once_with(0.5)
+        self.assertEqual(len(self.requests), 2)
+        self.assertEqual(self.request_body(0), self.request_body(1))
+        self.assertTrue(Path(paths[0]).is_file())
+
+    def test_tls_read_eof_preserves_chat_inputs_and_server_history(self):
+        from nbp.ui import gr_chat_send
+
+        Path("reference.png").write_bytes(self.png_data)
+        previous = [{"role": "user", "text": "Previous successful turn", "images": []}]
+        self.transport_failures.append((
+            httpx.ReadError("EOF occurred in violation of protocol (_ssl.c:997)"), ssl.SSLEOFError(),
+        ))
+        with patch("nbp.ui.log_turn_to_md", return_value="test-export"):
+            history, raw, prompt, _, files, _, _ = gr_chat_send(
+                "A new prompt", ["reference.png"], [], previous.copy(), FAKE_API_KEY, MODEL,
+                "auto", "1K", 0.9, 0.95, 40, 8192, "", False, True, "", self.service,
+            )
+        self.assertIn("手动重试", history[-1]["content"])
+        self.assertEqual(prompt, "A new prompt")
+        self.assertEqual(files, ["reference.png"])
+        self.assertEqual(raw, previous)
+        self.assertEqual(len(self.requests), 1)
+
+    def test_tls_certificate_error_is_not_retried(self):
+        self.transport_failures.append((
+            httpx.ConnectError("certificate verify failed"), ssl.SSLCertVerificationError(),
+        ))
+        with self.assertRaisesRegex(RuntimeError, "证书验证失败"):
+            self.service.generate(FAKE_API_KEY, params(prompt="A yellow leaf"))
+        self.assertEqual(len(self.requests), 1)
 
     def test_sdk_api_error_is_reported_without_creating_output(self):
         self.status_code = 400

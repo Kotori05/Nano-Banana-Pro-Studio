@@ -1,28 +1,57 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
+import threading
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .config import (
     ASPECT_RATIO_OPTIONS, DEFAULT_MODEL_OPTIONS, IMAGE_SIZE_OPTIONS, LAST_PARAMS_PATH,
     NANO_BANANA_2_LITE_MODEL, NANO_BANANA_3_ASPECT_AUTO, NANO_BANANA_3_BACKGROUNDS,
     NANO_BANANA_3_IMAGE_SIZES, NANO_BANANA_3_MODEL, NANO_BANANA_3_TASKS,
-    NANO_BANANA_3_THINKING_LEVELS,
+    NANO_BANANA_3_THINKING_LEVELS, OPENAI_IMAGE_MODELS,
 )
 
 
 APP_JSON_PREFIX = "NanoBananaParams:"
+OPENAI_ALLOWED_ASPECTS = {"16:9", "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "21:9"}
+
+
+def is_custom_size(image_size: str | None) -> bool:
+    return bool(re.fullmatch(r"\s*\d+\s*[xX×]\s*\d+\s*", image_size or ""))
+
+
+def parse_explicit_bool(raw: Any, field: str = "boolean", *, default: bool = False) -> bool:
+    """Parse booleans and compatible string/int flags strictly; reject unknown values."""
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int) and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+        if text == "":
+            return default
+        if text in {"1", "true", "yes", "on"}:
+            return True
+        if text in {"0", "false", "no", "off"}:
+            return False
+    raise ValueError(f"参数 {field} 无效：{raw!r}（仅支持 true/false/1/0）")
 
 
 @dataclass
 class GenerationParams:
     prompt: str = ""
-    model_name: str = DEFAULT_MODEL_OPTIONS[3]
+    model_name: str = NANO_BANANA_3_MODEL
     aspect_ratio: str = ASPECT_RATIO_OPTIONS[0]
-    image_size: str = IMAGE_SIZE_OPTIONS[0]
+    image_size: str = "8K"
     temperature: float = 0.9
     top_p: float = 0.95
     top_k: int = 40
@@ -33,7 +62,7 @@ class GenerationParams:
     extra: dict[str, Any] = field(default_factory=dict)
     nano_banana_task: str = "GENERATE"
     nano_banana_background: str = "AUTO"
-    nano_banana_thinking: str = "MEDIUM"
+    nano_banana_thinking: str = "MINIMAL"
     nano_banana_search_images: bool = False
 
     def public_dict(self) -> dict[str, Any]:
@@ -62,14 +91,21 @@ class GenerationParams:
             if self.aspect_ratio == NANO_BANANA_3_ASPECT_AUTO:
                 self.aspect_ratio = ASPECT_RATIO_OPTIONS[0]
             self.aspect_ratio = normalize_aspect_ratio(self.aspect_ratio)
+            size_upper = str(self.image_size or "").strip().upper()
+            if size_upper in IMAGE_SIZE_OPTIONS:
+                self.image_size = size_upper
             if self.image_size not in IMAGE_SIZE_OPTIONS:
                 self.image_size = IMAGE_SIZE_OPTIONS[0]
         self.temperature = float(self.temperature)
         self.top_p = float(self.top_p)
         self.top_k = int(self.top_k)
         self.max_output_tokens = int(self.max_output_tokens)
-        self.enable_search = bool(self.enable_search)
-        self.save_png_parameters = bool(self.save_png_parameters)
+        self.enable_search = parse_explicit_bool(self.enable_search, "enable_search", default=False)
+        self.save_png_parameters = parse_explicit_bool(self.save_png_parameters, "save_png_parameters", default=True)
+        if self.model_name in OPENAI_IMAGE_MODELS or self.model_name.startswith("gpt-image-"):
+            self.enable_search = False
+        if self.model_name != NANO_BANANA_3_MODEL:
+            self.nano_banana_search_images = False
         if self.model_name == NANO_BANANA_2_LITE_MODEL:
             self.image_size = "1K"
             self.enable_search = False
@@ -86,7 +122,9 @@ class GenerationParams:
             if value not in choices:
                 raise ValueError(f"Nano Banana 3 {field_name} 可选值：{', '.join(choices)}。")
             setattr(self, field_name, value)
-        self.nano_banana_search_images = self.nano_banana_search_images in (True, 1, "1", "true", "on")
+        self.nano_banana_search_images = parse_explicit_bool(
+            self.nano_banana_search_images, "nano_banana_search_images", default=False
+        )
         aspect = str(self.aspect_ratio or "").strip()
         if aspect.lower() in {"", "auto", NANO_BANANA_3_ASPECT_AUTO}:
             self.aspect_ratio = NANO_BANANA_3_ASPECT_AUTO
@@ -122,6 +160,69 @@ def aspect_key(value: str | None) -> str:
         return "1:1"
     match = re.search(r"\d+\s*:\s*\d+", str(value))
     return match.group(0).replace(" ", "") if match else "1:1"
+
+
+def allowed_sizes_for_model(model_name: str, nano_banana_task: str = "GENERATE") -> list[str]:
+    """Single source of truth for valid image_size choices across UI, API and queue."""
+    if model_name == NANO_BANANA_3_MODEL:
+        task = str(nano_banana_task or "GENERATE").strip().upper()
+        if task == "UPSCALE":
+            return [size for size in NANO_BANANA_3_IMAGE_SIZES if size != "1K"]
+        if task == "SVG_LAYERING":
+            return [size for size in NANO_BANANA_3_IMAGE_SIZES if size in {"1K", "2K"}]
+        return list(NANO_BANANA_3_IMAGE_SIZES)
+    if model_name == NANO_BANANA_2_LITE_MODEL:
+        return ["1K"]
+    return ["1K", "2K", "4K"]
+
+
+def parse_explicit_image_size(raw_size: Any, model_name: str, nano_banana_task: str = "GENERATE") -> str:
+    """Strictly parse and normalize an explicit image_size without silently falling back."""
+    text = str(raw_size if raw_size is not None else "").strip()
+    is_nb3 = model_name == NANO_BANANA_3_MODEL
+    task = str(nano_banana_task or "GENERATE").strip().upper()
+    allowed = allowed_sizes_for_model(model_name, task)
+    upper = text.upper()
+    if upper in allowed:
+        return upper
+    if is_nb3 and task == "GENERATE":
+        custom = re.fullmatch(r"([1-9][0-9]{0,4})\s*[xX×]\s*([1-9][0-9]{0,4})", text)
+        if custom:
+            width, height = map(int, custom.groups())
+            if not 512**2 <= width * height <= 2048**2 or max(width, height) > 8 * min(width, height):
+                raise ValueError("参数 image_size 无效：Vertex 自定义尺寸像素面积需在 512×512 至 2048×2048 之间，宽高比需在 1:8 至 8:1 之间。")
+            return f"{width}x{height}"
+    scope = f"{model_name} ({task})" if is_nb3 else model_name
+    raise ValueError(f"image_size={raw_size!r} 不适用于 {scope}（允许：{', '.join(allowed)}）")
+
+
+def parse_explicit_aspect_ratio(raw_aspect: Any, model_name: str) -> str:
+    """Strictly parse and normalize an explicit aspect_ratio without silent fallback."""
+    text = str(raw_aspect if raw_aspect is not None else "").strip()
+    if not text:
+        raise ValueError("参数 aspect_ratio 不能为空")
+    is_nb3 = model_name == NANO_BANANA_3_MODEL
+    is_openai = model_name in OPENAI_IMAGE_MODELS or model_name.startswith("gpt-image-")
+    if text == NANO_BANANA_3_ASPECT_AUTO or text.lower() == "auto" or text == "自动":
+        if not is_nb3:
+            raise ValueError(f"参数 aspect_ratio 无效：{raw_aspect!r} 仅适用于 {NANO_BANANA_3_MODEL}")
+        return NANO_BANANA_3_ASPECT_AUTO
+    option_by_key = {option.split()[0]: option for option in ASPECT_RATIO_OPTIONS}
+    if text in ASPECT_RATIO_OPTIONS:
+        key = text.split()[0]
+        if is_openai and key not in OPENAI_ALLOWED_ASPECTS:
+            raise ValueError(f"参数 aspect_ratio 无效：{raw_aspect!r} 不适用于 {model_name}")
+        return text
+    match = re.fullmatch(r"(\d+)\s*:\s*(\d+)", text)
+    if match:
+        key = f"{int(match.group(1))}:{int(match.group(2))}"
+        canonical = option_by_key.get(key)
+        if canonical is None:
+            raise ValueError(f"参数 aspect_ratio 无效：{raw_aspect!r} 不在支持的宽高比列表中")
+        if is_openai and key not in OPENAI_ALLOWED_ASPECTS:
+            raise ValueError(f"参数 aspect_ratio 无效：{raw_aspect!r} 不适用于 {model_name}")
+        return canonical
+    raise ValueError(f"参数 aspect_ratio 无效：{raw_aspect!r} 格式无效；请使用标准比例（如 16:9）或界面选项")
 
 
 def normalize_aspect_ratio(value: str | None) -> str:
@@ -210,11 +311,47 @@ def parse_webui_text(text: str | None) -> GenerationParams:
     return GenerationParams.from_dict(data)
 
 
+_LAST_PARAMS_TLS = threading.local()
+
+
+@contextmanager
+def suppress_last_params() -> Iterator[None]:
+    """Temporarily skip save_last_params() on the current thread (used per-item in normal queue)."""
+    depth = int(getattr(_LAST_PARAMS_TLS, "suppress_depth", 0) or 0)
+    _LAST_PARAMS_TLS.suppress_depth = depth + 1
+    try:
+        yield
+    finally:
+        _LAST_PARAMS_TLS.suppress_depth = max(0, depth)
+
+
 def save_last_params(params: GenerationParams) -> None:
-    LAST_PARAMS_PATH.write_text(
-        json.dumps(params.public_dict(), ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    """Persist dispatch inputs before any network write, without credentials."""
+    if int(getattr(_LAST_PARAMS_TLS, "suppress_depth", 0) or 0) > 0:
+        return
+    data = params.public_dict()
+    extra = dict(data.get("extra") or {})
+    for key in ("openai_mask_path", "openai_mask_target", "user_image_fingerprints"):
+        extra.pop(key, None)
+    data["extra"] = extra
+    data["saved_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+    data["saving_phase"] = "dispatching"
+    text = json.dumps(data, ensure_ascii=False, indent=2)
+    LAST_PARAMS_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=LAST_PARAMS_PATH.name + ".", suffix=".part",
+                                dir=str(LAST_PARAMS_PATH.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(name, LAST_PARAMS_PATH)
+    except BaseException:
+        try:
+            os.unlink(name)
+        except OSError:
+            pass
+        raise
 
 
 def load_last_params() -> GenerationParams:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import atexit
 import mimetypes
 import os
 import re
@@ -27,11 +28,13 @@ from .config import (
     save_presets_to_config,
 )
 from .export import log_turn_to_md
-from .generation import GenerationService
+from .generation import GeminiTransportError, GenerationService
 from .openai_images import OPENAI_ASPECT_RATIOS, is_openai_image_model, openai_image_size
-from .params import GenerationParams, aspect_key, format_params_preview, load_last_params
+from .params import GenerationParams, allowed_sizes_for_model, aspect_key, format_params_preview, is_custom_size, load_last_params
 from .png_metadata import read_png_parameters
 from .queue_service import QueueService
+from .costing import estimate_text, get_ledger
+from .task_runtime import TaskRuntime
 
 
 NANO_BANANA_3_CUSTOM_SIZE_TIP = "Cloud Vertex 支持输入自定义尺寸（例如 1024x768），总像素约为 512² 至 2048²，宽高比限 1:8 至 8:1。宽高比由输入的尺寸决定。"
@@ -279,6 +282,7 @@ def gr_chat_send(
     nano_banana_background: str = "AUTO",
     nano_banana_thinking: str = "MEDIUM",
     nano_banana_search_images: bool = False,
+    include_history: bool = False,
 ):
     image_files = normalize_file_list(image_files)
     params = make_params(
@@ -321,14 +325,16 @@ def gr_chat_send(
         history.append({"role": "user", "content": user_display})
     response_content: dict[str, Any] = {}
     generate_options = {"response_content": response_content} if nano_banana_3 else {}
-    request_history = raw_messages.copy()
+    # Default: each generation is independent. Existing conversation remains
+    # visible but is sent only when the user explicitly opts in.
+    request_history = raw_messages.copy() if include_history else []
     if not nano_banana_3:
         request_history = [
             {**message, "images": [path for path in message.get("images") or [] if is_raster_image(path)]}
             if "nano_banana_task" in message else message
             for message in request_history
         ]
-    raw_messages.append(user_message)
+    keep_inputs = False
     try:
         reply_text, generated_images = generation_service.generate(
             api_key=api_key,
@@ -338,10 +344,11 @@ def gr_chat_send(
             openai_api_key=openai_api_key,
             **generate_options,
         )
+    except GeminiTransportError as exc:
+        keep_inputs = True
+        reply_text = f"错误: {exc}"
+        generated_images = []
     except Exception as exc:
-        import traceback
-
-        traceback.print_exc()
         reply_text = f"错误: {exc}"
         generated_images = []
 
@@ -359,6 +366,10 @@ def gr_chat_send(
         assistant_image_paths=generated_images,
         params=params,
     )
+    if keep_inputs:
+        return history, raw_messages, user_input, gr.update(), image_files, format_selected_images(image_files, params.model_name), session_dir
+
+    raw_messages.append(user_message)
     raw_images = []
     if nano_banana_3:
         raw_images = [path for path in generated_images if is_raster_image(path)]
@@ -511,8 +522,7 @@ def queue_submit(
         api_key=api_key or "",
         openai_api_key=openai_api_key,
     )
-    choices = queue_service.group_choices()
-    return queue_refresh(queue_service, choices[-1] if choices else None)
+    return queue_refresh(queue_service, None)
 
 
 def queue_move(selected_id: str, direction: int, queue_service: QueueService):
@@ -536,7 +546,10 @@ def queue_action(action: str, selected_id: str, queue_service: QueueService):
     elif action == "abort":
         queue_service.abort()
     elif action == "resume":
-        queue_service.resume()
+        try:
+            queue_service.resume_group(selected_id or "")
+        except ValueError:
+            pass
     return queue_refresh(queue_service, selected_id)
 
 
@@ -577,10 +590,6 @@ def load_optional_plugins(plugin_dir: str = "plugins") -> None:
             print(f"[WARN] Failed to load optional plugin {file_path.name}: {exc}")
 
 
-def is_custom_size(image_size: str | None) -> bool:
-    return bool(re.fullmatch(r"\s*\d+\s*[xX×]\s*\d+\s*", image_size or ""))
-
-
 def model_aspect_for_ui(model_name: str, aspect_ratio: str, image_size: str = "", task: str = "GENERATE"):
     supported = ASPECT_RATIO_OPTIONS
     choices = supported
@@ -601,11 +610,7 @@ def model_aspect_for_ui(model_name: str, aspect_ratio: str, image_size: str = ""
 
 
 def nano_banana_sizes_for_task(task: str) -> list[str]:
-    if task == "UPSCALE":
-        return [size for size in NANO_BANANA_3_IMAGE_SIZES if size != "1K"]
-    if task == "SVG_LAYERING":
-        return [size for size in NANO_BANANA_3_IMAGE_SIZES if size in {"1K", "2K"}]
-    return NANO_BANANA_3_IMAGE_SIZES
+    return allowed_sizes_for_model(NANO_BANANA_3_MODEL, task)
 
 
 def model_image_size_for_ui(model_name: str, image_size: str, nano_banana_task: str = "GENERATE"):
@@ -748,21 +753,95 @@ def create_nano_banana_controls(initial: GenerationParams):
     return controls, task, background, thinking, search_images
 
 
+ASYNC_MODE_CHOICES = ["后台任务（Background）", "批处理（Batch）"]
+ASYNC_PROVIDERS = ["Google", "OpenAI"]
+
+
+def task_mode_key(label: str) -> str:
+    return "batch" if "批处理" in str(label) or str(label).lower() == "batch" else "background"
+
+
+def task_preview_ui(mode_label: str, model: str, image_size: str) -> str:
+    mode = task_mode_key(mode_label)
+    provider = "OpenAI" if is_openai_image_model(model) else "Google"
+    preview = estimate_text(provider, model, mode, image_size)
+    boundary = ""
+    if provider == "Google" and mode == "background" and model != NANO_BANANA_3_MODEL:
+        boundary = "\n\n⚠ Google 后台仅支持 gemini-nano-banana-3；其它模型请选择 Batch 或仅在主页面即时生成。"
+    elif provider == "Google" and mode == "batch":
+        boundary = "\n\nGoogle Batch 使用 Developer API Key；默认基础输出价减半，专用图像任务当前只即时生成。"
+    elif provider == "Google" and mode == "background":
+        boundary = "\n\n使用 Interactions background=true 且 store=true；提交后轮询同一 ID，不自动重发。"
+    elif provider == "OpenAI" and mode == "batch":
+        boundary = "\n\nOpenAI Batch 当前仅无参考图文生图（/v1/images/generations，24h）。"
+    elif provider == "OpenAI":
+        boundary = "\n\nOpenAI Background 通过 Responses 图片工具，顶层主线模型默认 gpt-6.3-astra；不是 Images API 的透明背景字段。"
+    return preview + boundary + "\n\n" + get_ledger().summary()
+
+
+def main_cost_preview_ui(model: str, image_size: str) -> str:
+    """Immediate-request expected price, using the same published price book."""
+    provider = "OpenAI" if is_openai_image_model(model) else "Google"
+    return estimate_text(provider, model, "standard", image_size)
+
+
+def task_submit_ui(
+    mode_label: str, model: str, prompt_text: str, uploaded: Any, image_size: str, aspect_ratio: str,
+    nano_task: str, nano_background: str, nano_thinking: str, search_images: bool,
+    google_key: str, openai_key: str, host_model: str, runtime: TaskRuntime,
+):
+    try:
+        mode = task_mode_key(mode_label)
+        if mode == "batch":
+            raise ValueError("真实 Batch 只能先保存智能队列任务组、选中任务组后提交；一个 Prompt 的多行文本不会拆成多条请求。")
+        refs = normalize_file_list(uploaded)
+        params = make_params(
+            prompt_text, model, aspect_ratio, image_size, 0.9, .95, 40, 8192, "", False, True,
+            nano_task, nano_background, nano_thinking, search_images,
+        )
+        if refs:
+            validate_attachments(params, refs)
+        prompts = [prompt_text]
+        if not prompts or not any(str(p).strip() for p in prompts):
+            raise ValueError("请输入 Prompt；Batch 每行是一份独立 Prompt。")
+        job = runtime.submit(mode, params, prompts=prompts, references=refs,
+                             google_key=google_key, openai_key=openai_key, host_model=host_model)
+        status = (f"已提交本地任务 {job['id'][:8]}（{job['mode']}）。提交前已保存上次参数；"
+                  "远端任务 ID 和结果会显示在下方任务表。")
+        return runtime.task_text(), get_ledger().summary(), status
+    except Exception as exc:
+        # Local validation failures never create a remote task.
+        return runtime.task_text(), get_ledger().summary(), f"提交失败（尚未发送）：{exc}"
+
+
+def task_manual_query_ui(provider: str, mode_label: str, remote_id: str, model: str,
+                         google_key: str, openai_key: str, runtime: TaskRuntime):
+    try:
+        job = runtime.query(provider, task_mode_key(mode_label), remote_id,
+                            google_key=google_key, openai_key=openai_key, model=model)
+        return runtime.task_text(), get_ledger().summary(), runtime.last_message
+    except Exception as exc:
+        return runtime.task_text(), get_ledger().summary(), f"手动查询失败：{exc}"
+
+
+def task_resume_ui(google_key: str, openai_key: str, runtime: TaskRuntime):
+    message = runtime.resume_pending(google_key, openai_key)
+    return runtime.task_text(), get_ledger().summary(), message
+
+
 def create_gradio_app() -> gr.Blocks:
     presets = load_presets_from_config()
     first_key = next(iter(presets.keys()), None)
     initial = GenerationParams.from_dict(presets.get(first_key, {})) if first_key else GenerationParams()
     generation_service = GenerationService(max_concurrency=1)
     queue_service = QueueService(generation_service)
+    task_runtime = TaskRuntime()
+    atexit.register(task_runtime.close)
 
     with gr.Blocks(title="Banana Studio") as demo:
         gr.Markdown("# Banana Studio")
-        openai_api_key = gr.Textbox(
-            label="OpenAI API Key（主页面 / 智能队列共用）",
-            type="password",
-            placeholder="sk-...；留空使用 OPENAI_API_KEY 环境变量或 OPENAI_API_KEY.txt",
-            info="仅用于 GPT Image 模型；页面填写的密钥不保存到预设、PNG 或生成记录。",
-        )
+        task_startup_banner = gr.Markdown(task_runtime.startup_text() if task_runtime.store.pending() else "")
+        global_cost_display = gr.Markdown(get_ledger().summary())
         with gr.Tabs():
             with gr.Tab("主页面"):
                 raw_messages_state = gr.State([])
@@ -775,6 +854,12 @@ def create_gradio_app() -> gr.Blocks:
                             label="GOOGLE_CLOUD_API_KEY（留空则使用环境变量）",
                             value=os.environ.get("GOOGLE_CLOUD_API_KEY", ""),
                             type="password",
+                        )
+                        openai_api_key = gr.Textbox(
+                            label="OpenAI API Key（主页面 / 智能队列共用）",
+                            type="password",
+                            placeholder="sk-...；留空使用 OPENAI_API_KEY 环境变量或 OPENAI_API_KEY.txt",
+                            info="仅用于 GPT Image 模型，密钥不写入预设、PNG 或生成记录。",
                         )
                         model_name = gr.Dropdown(label="模型", choices=MODEL_CHOICES, value=initial.model_name)
                         enable_search = gr.Checkbox(label="启用 Google Search", value=initial.enable_search)
@@ -824,6 +909,7 @@ def create_gradio_app() -> gr.Blocks:
                             send_btn = gr.Button("发送", variant="primary")
                             clear_images_btn = gr.Button("清空附件")
                             clear_btn = gr.Button("清空对话")
+                        main_cost_preview = gr.Markdown(main_cost_preview_ui(initial.model_name, initial_size["value"]))
 
                 main_nano_params = [main_task, main_background, main_thinking, main_search_images]
                 main_param_outputs = [
@@ -898,6 +984,11 @@ def create_gradio_app() -> gr.Blocks:
                     fn=lambda *args: model_controls_for_ui(*args)[-1],
                     inputs=model_inputs, outputs=model_info, queue=False, show_progress="hidden",
                 )
+                gr.on(
+                    triggers=[model_name.change, image_size.change],
+                    fn=main_cost_preview_ui, inputs=[model_name, image_size],
+                    outputs=[main_cost_preview], queue=False, show_progress="hidden",
+                )
 
                 btn_save_preset.click(
                     fn=save_preset,
@@ -951,7 +1042,7 @@ def create_gradio_app() -> gr.Blocks:
                         queue_selected_images = gr.Textbox(label="已选择参考附件（上传顺序）", value=format_selected_images([]), lines=5, interactive=False)
                         queue_clear_images_btn = gr.Button("清空参考附件")
                         with gr.Row():
-                            queue_batch = gr.Slider(label="执行次数", minimum=1, maximum=32, value=4, step=1)
+                            queue_batch = gr.Slider(label="执行次数（其中单条 Prompt 的重复抽卡次数）", minimum=1, maximum=32, value=1, step=1)
                             queue_strategy = gr.Radio(
                                 label="差异化策略",
                                 choices=["随机种子扰动", "风格轮换", "仅参数变化"],
@@ -972,7 +1063,7 @@ def create_gradio_app() -> gr.Blocks:
                             queue_sys = gr.Textbox(label="System Instruction（系统指令）", lines=2)
                             queue_save_png = gr.Checkbox(label="保存生成参数到 PNG", value=True)
                         queue_api_key = gr.Textbox(label="Google API Key（可选）", type="password")
-                        gr.Markdown("GPT Image 使用页面顶部的 **OpenAI API Key**。宽高比支持 1:3 至 3:1；尺寸为 1K / 2K / 4K。Google Search 和采样参数仅用于 Gemini。")
+                        gr.Markdown("GPT Image 使用主页面设置中 Google 密钥下方的 **OpenAI API Key**。宽高比支持 1:3 至 3:1；尺寸为 1K / 2K / 4K。Google Search 和采样参数仅用于 Gemini。")
                         gr.Markdown("Nano Banana 2 / 2.1 支持 1K、2K、4K；2 Lite 仅支持 1K，最多 4096 输出 tokens，不支持搜索。")
                         queue_submit_btn = gr.Button("加入任务组")
                     with gr.Column(scale=5):
@@ -1077,6 +1168,107 @@ def create_gradio_app() -> gr.Blocks:
                 refresh_timer.tick(
                     fn=lambda: queue_refresh(queue_service, include_files=True),
                     outputs=[*queue_outputs, queue_files],
+                )
+
+            with gr.Tab("后台 / 批量 / 计费"):
+                gr.Markdown("### 服务端后台 / Batch 任务与本地计价")
+                gr.Markdown(
+                    "这里才是真正的服务端异步：Google Interactions `background=true, store=true`（目前仅 "
+                    "`gemini-nano-banana-3`）、OpenAI Responses 图片工具后台任务，以及 Google / OpenAI Batch。"
+                    "常规主页面仍保持标准即时生成；API Key 不写入 SQLite。详见 `docs/ASYNC-BILLING.md`。"
+                )
+                gr.Markdown(task_runtime.startup_text())
+                with gr.Row():
+                    task_resume_btn = gr.Button("确认并恢复未完成任务（仅查询，不重发）", variant="primary")
+                    task_cost_total = gr.Markdown(get_ledger().summary())
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        task_mode = gr.Radio(label="请求模式（Batch 请先保存并选择队列任务组）",
+                                             choices=ASYNC_MODE_CHOICES[:1], value=ASYNC_MODE_CHOICES[0])
+                        task_model = gr.Dropdown(label="图像模型", choices=MODEL_CHOICES, value=NANO_BANANA_3_MODEL)
+                        task_prompt = gr.Textbox(
+                            label="Prompt（Batch：每行一份独立请求）", lines=5,
+                            placeholder="Background：一个 Prompt；Batch：每行一个 Prompt",
+                        )
+                        task_uploads = gr.File(label="参考图（Google Background/Batch；OpenAI Background 也支持）",
+                                               file_count="multiple", type="filepath", file_types=["image"])
+                        task_size = gr.Dropdown(label="尺寸", choices=["1K", "2K", "4K", "8K"], value="1K")
+                        task_aspect = gr.Dropdown(
+                            label="宽高比", choices=ASPECT_RATIO_OPTIONS,
+                            value=initial.aspect_ratio if initial.aspect_ratio in ASPECT_RATIO_OPTIONS else ASPECT_RATIO_OPTIONS[0],
+                        )
+                        with gr.Accordion("高级参数（NB3 专用任务 / 背景 / 思考）", open=False):
+                            task_nano_group, task_nano_task, task_nano_background, task_nano_thinking, task_nano_search = (
+                                create_nano_banana_controls(GenerationParams())
+                            )
+                            task_nano_group.visible = True
+                        task_host_model = gr.Textbox(
+                            label="OpenAI 主线模型（仅 Background）", value="gpt-6.3-astra",
+                            info="Responses 顶层 model；图像工具仍使用上方选择的 GPT Image 模型。需要账户有对应访问权限。",
+                        )
+                        task_submit_btn = gr.Button("提交异步任务", variant="primary")
+                        task_status = gr.Textbox(label="提交 / 恢复 / 手动查询结果", lines=3)
+                        task_cost_preview = gr.Markdown(
+                            task_preview_ui(ASYNC_MODE_CHOICES[0], NANO_BANANA_3_MODEL, "1K")
+                        )
+                    with gr.Column(scale=2):
+                        task_textbox = gr.Textbox(label="任务表（每 2 秒读取本地 SQLite；仅确认后才网络轮询）",
+                                                  value=task_runtime.task_text(), lines=16, interactive=False)
+                        with gr.Accordion("手动查询 / 导入已有远端任务 ID", open=False):
+                            gr.Markdown(
+                                "先看控制台 `[RECV]` / `[TASK_ID]` 诊断日志。输入日志中已有的 Google Interaction/Job 名或 "
+                                "OpenAI response/batch ID。已跟踪的任务会重新查询；其它任务会导入为手动任务。"
+                                "不会重新提交。手动导入缺少原 Prompt 时，PNG 中的参数为通用占位参数。"
+                            )
+                            with gr.Row():
+                                task_manual_provider = gr.Dropdown(label="供应商", choices=ASYNC_PROVIDERS, value="Google")
+                                task_manual_mode = gr.Radio(label="远端类型", choices=ASYNC_MODE_CHOICES, value=ASYNC_MODE_CHOICES[0])
+                            task_manual_id = gr.Textbox(label="远端任务 ID", placeholder="v1_…（Interaction）或 resp_… / batch_… / batches/…")
+                            task_manual_model = gr.Dropdown(label="导入时用于 PNG 元数据的模型", choices=MODEL_CHOICES, value=NANO_BANANA_3_MODEL)
+                            task_manual_btn = gr.Button("手动查询 / 导入并继续处理")
+                        gr.Markdown(
+                            "**计费说明**：Google 显示按所选分辨率的图像输出基础估价（Batch 半价）；OpenAI "
+                            "`quality=auto` 无固定张价，显示实际输出 tokens 单价，响应有 usage 后再估算。"
+                            "累计从本次进程启动起算，包含发送尝试的估价，**不是供应商最终账单**。"
+                            "普通 API Key 无法读取官方余额；这里不显示猜测的余额。"
+                        )
+                task_submit_btn.click(
+                    fn=lambda *args: task_submit_ui(*args, runtime=task_runtime),
+                    inputs=[
+                        task_mode, task_model, task_prompt, task_uploads, task_size, task_aspect,
+                        task_nano_task, task_nano_background, task_nano_thinking, task_nano_search,
+                        api_key, openai_api_key, task_host_model,
+                    ],
+                    outputs=[task_textbox, task_cost_total, task_status],
+                )
+                task_resume_btn.click(
+                    fn=lambda google_key, openai_key: task_resume_ui(google_key, openai_key, task_runtime),
+                    inputs=[api_key, openai_api_key],
+                    outputs=[task_textbox, task_cost_total, task_status], queue=False,
+                )
+                task_manual_btn.click(
+                    fn=lambda provider, mode, remote_id, model, google_key, openai_key: task_manual_query_ui(
+                        provider, mode, remote_id, model, google_key, openai_key, task_runtime,
+                    ),
+                    inputs=[task_manual_provider, task_manual_mode, task_manual_id, task_manual_model, api_key, openai_api_key],
+                    outputs=[task_textbox, task_cost_total, task_status], queue=False,
+                )
+                gr.on(
+                    triggers=[task_mode.change, task_model.change, task_size.change],
+                    fn=task_preview_ui, inputs=[task_mode, task_model, task_size],
+                    outputs=[task_cost_preview], queue=False, show_progress="hidden",
+                )
+                task_model.change(
+                    fn=lambda model: gr.update(visible=model == NANO_BANANA_3_MODEL),
+                    inputs=[task_model], outputs=[task_nano_group], queue=False, show_progress="hidden",
+                )
+                task_timer = gr.Timer(2)
+                task_timer.tick(
+                    fn=lambda: (task_runtime.task_text(), get_ledger().summary(),
+                                task_runtime.startup_text() if task_runtime.store.pending() else "",
+                                get_ledger().summary()),
+                    outputs=[task_textbox, task_cost_total, task_startup_banner, global_cost_display],
+                    queue=False, show_progress="hidden",
                 )
 
             load_optional_plugins("plugins")

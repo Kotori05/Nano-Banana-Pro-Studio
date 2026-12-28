@@ -20,16 +20,26 @@ class OpenAIUITests(unittest.TestCase):
         original_cwd = Path.cwd()
         os.chdir(temp.name)
         self.addCleanup(os.chdir, original_cwd)
+        env_patch = patch.dict(os.environ, {"BANANA_STUDIO_STATE_DIR": str(Path(temp.name) / "state")})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         self.demo = create_gradio_app()
         self.addCleanup(self.demo.close)
 
     def key_callbacks(self):
         key = next(block for block in self.demo.blocks.values()
                    if getattr(block, "label", "") == "OpenAI API Key（主页面 / 智能队列共用）")
+        siblings = key.parent.children
+        index = siblings.index(key)
+        self.assertGreater(index, 0)
+        self.assertEqual(siblings[index - 1].label, 'GOOGLE_CLOUD_API_KEY（留空则使用环境变量）')
+        self.assertEqual(siblings[index + 1].label, '模型')
         self.assertEqual(key.type, "password")
         self.assertFalse(key.value)
         callbacks = [fn for fn in self.demo.fns.values() if key in fn.inputs]
-        self.assertEqual(len(callbacks), 2)
+        # Main + queue plus the new task submit/resume/manual-query callbacks
+        # all bind the same page credentials without persisting them.
+        self.assertEqual(len(callbacks), 5)
         return callbacks
 
     @staticmethod

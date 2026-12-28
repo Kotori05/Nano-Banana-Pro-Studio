@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Banana Studio</title>
+  <link rel="stylesheet" href="/assets/css/app.css">
+</head>
+<body>
+<div id="app" v-cloak>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-mark">B</span><div><strong>Banana Studio</strong><small>本地图像工作台</small></div></div>
+      <nav aria-label="功能导航">
+        <button v-for="item in nav" :key="item.key" class="nav-item" :class="{active:state.view===item.key}" @click="state.view=item.key">
+          <span class="nav-icon">{{ item.icon }}</span><span>{{ item.name }}</span>
+        </button>
+      </nav>
+      <div class="sidebar-foot"><span class="dot"></span>FastAPI · Vue ESM<br><small>无需 npm / 构建 · 本地 127.0.0.1</small></div>
+    </aside>
+
+    <main class="center">
+      <header class="topbar"><h1>{{ nav.find(item => item.key === state.view).name }}</h1><small v-if="state.boot">{{ state.boot.version }}</small><span class="pill" role="status">SSE {{ state.connection }}</span><button v-if="state.connection==='已断开'" class="btn small" @click="connectEvents">重新连接</button></header>
+      <details v-if="state.boot?.queue_recovery?.length" class="banner startup">
+        <summary>{{ state.boot.queue_recovery.length }} 个历史任务组无法载入，已保留原始记录，未自动发送。展开查看原因</summary>
+        <p v-for="group in state.boot.queue_recovery">{{ group.id }} · {{ group.reason }}</p>
+        <a class="download" href="/api/queue/recovery.json" download>下载脱敏记录</a>
+      </details>
+      <div v-if="state.startup" class="banner startup">⚠ {{ state.startup }} <button class="btn small" @click="resumePending">确认并恢复未完成任务</button></div>
+      <div v-if="state.error" class="banner error">{{ state.error }} <button class="link" @click="state.error=''">关闭</button></div>
+      <div v-if="state.sessionError" class="banner error">{{ state.sessionError }} <button class="link" @click="loadSession">重新读取会话</button></div>
+      <div v-if="state.status" class="status-line">{{ state.status }}</div>
+
+      <div v-if="state.boot && state.view==='chat'" class="chat-layout">
+        <section class="workspace">
+          <div class="message-list" ref="messages">
+            <div v-if="!state.session.messages.length" class="empty-chat">
+              <div class="empty-mark">✦</div><h2>从一个想法开始</h2>
+              <p>当前默认：gemini-nano-banana-3 · 16:9 · 8K · GENERATE · AUTO · MINIMAL。</p>
+              <p>默认独立生成，不带历史。需要连续性时在上方勾选“携带历史消息”。</p>
+            </div>
+            <article v-for="(msg,index) in state.session.messages" :key="index" class="message" :class="msg.role">
+              <div class="avatar">{{ msg.role==='user' ? '你' : 'AI' }}</div>
+              <div class="message-body">
+                <div class="message-role">{{ msg.role==='user' ? '你' : 'Banana Studio' }} <small v-if="msg.paused">· 本地已暂停查询</small><small v-else-if="msg.pending">· {{ statusLabel(msg.status || 'running') }}</small></div>
+                <div class="message-text">{{ msg.text }}</div>
+                <div v-if="msg.paused" class="paused-box"><span>已停止本地轮询（非远端取消）</span><button v-if="msg.job" class="btn small" @click="resumeStoppedById(msg.job)">明确恢复查询</button></div>
+                <div v-else-if="msg.pending" class="typing"><i></i><i></i><i></i> 服务端后台执行中，15 秒后查询</div>
+                <div v-if="msg.images && msg.images.length" class="image-grid">
+                  <a v-for="path in msg.images" :key="path" :href="assetUrl(path)" target="_blank"><img :src="assetUrl(path)" alt="生成结果"></a>
+                </div>
+              </div>
+            </article>
+          </div>
+          <div class="composer">
+            <div class="composer-title mode-row"><span>工作区参数 <small>仅显示当前模型适用的设置</small></span>
+              <label>发送方式<select v-model="state.request_mode"><option value="auto">自动（按任务和附件选择即时或后台）</option><option value="background">服务端 Background</option><option value="batch">Batch（先保存任务组）</option></select></label>
+            </div>
+            <div class="param-grid">
+              <label>模型<select v-model="state.params.model_name"><option v-for="m in state.boot.models" :key="m.value" :value="m.value">{{ m.label }}</option></select></label>
+              <label>尺寸<select v-model="state.params.image_size"><option v-if="!state.params.image_size" value="" disabled>请重新选择尺寸</option><option v-for="s in sizeChoices()" :key="s" :value="s">{{ s }}</option></select></label>
+              <label class="wide">宽高比<select v-model="state.params.aspect_ratio"><option v-for="a in aspectChoices()" :key="a" :value="a">{{ a }}</option></select></label>
+              <template v-if="hasNano()">
+                <label>NB3 任务<select v-model="state.params.nano_banana_task"><option v-for="t in state.boot.tasks" :key="t" :value="t">{{ t }}</option></select></label>
+                <div v-if="state.boot.keys?.vertex && state.params.nano_banana_task==='GENERATE' && state.request_mode==='auto'" class="wide custom-size">
+                  <label>自定义像素尺寸<input v-model.trim="state.customSizeDraft" placeholder="例如 1920x1080" @keydown.enter.prevent="!$event.isComposing && applyCustomSize()"></label>
+                  <button class="btn" @click="applyCustomSize()">应用尺寸</button>
+                </div>
+                <label>背景<select v-model="state.params.nano_banana_background"><option v-for="t in state.boot.backgrounds" :key="t" :value="t">{{ t }}</option></select></label>
+                <label>思考级别<select v-model="state.params.nano_banana_thinking"><option v-for="t in state.boot.thinking" :key="t" :value="t">{{ t }}</option></select></label>
+                <label class="check"><input type="checkbox" v-model="state.params.nano_banana_search_images"> 图片搜索</label>
+              </template>
+              <label v-if="provider()==='Google' && (!hasNano() || state.params.nano_banana_task==='GENERATE' || state.params.enable_search)" class="check"><input type="checkbox" v-model="state.params.enable_search"> Google Search</label>
+              <label class="check"><input type="checkbox" v-model="state.params.save_png_parameters"> 写入 PNG 参数</label>
+              <label class="check history-toggle"><input type="checkbox" v-model="state.includeHistory"> 携带历史消息（默认关闭）</label>
+              <p v-if="state.request_mode==='batch' && hasBatchSearch(state.params)" class="warn-text wide">{{ batchSearchWarning }}</p>
+              <label class="check"><input type="checkbox" v-model="state.autoLoadLast" @change="toggleAutoLoadLast"> 启动自动读取上次参数</label>
+            </div>
+            <details class="settings-box"><summary>设置：API Key · {{ provider()==='OpenAI' ? 'GPT Image 选项 · System' : (hasNano() ? 'System' : '采样 · System') }} · 预设</summary>
+              <div class="param-grid">
+                <label v-if="provider()==='Google'">Google API Key<input type="password" v-model="state.googleKey" placeholder="留空使用环境变量 / 本地 Key 文件"></label>
+                <label v-if="provider()==='OpenAI'">OpenAI API Key<input type="password" v-model="state.openaiKey" placeholder="留空使用环境变量 / OPENAI_API_KEY.txt"></label>
+                <template v-if="provider()==='Google' && !hasNano()">
+                  <label>temperature<input type="number" step="0.05" min="0" max="2" v-model.number="state.params.temperature"></label>
+                  <label>top_p<input type="number" step="0.01" min="0" max="1" v-model.number="state.params.top_p"></label>
+                  <label>top_k<input type="number" min="1" max="100" v-model.number="state.params.top_k"></label>
+                  <label>max_output_tokens<input type="number" min="256" max="32768" v-model.number="state.params.max_output_tokens"></label>
+                </template>
+                <template v-if="provider()==='OpenAI'">
+                  <label>API 质量<select v-model="state.params.openai_quality"><option v-for="q in openaiQualityChoices(state.params.model_name)" :key="q">{{ q }}</option></select></label>
+                  <label>格式<select v-model="state.params.openai_format" :disabled="openaiAdvancedLocked()"><option>png</option><option>jpeg</option><option>webp</option></select></label>
+                  <label v-if="['jpeg','webp'].includes(state.params.openai_format)">压缩率 0–100<select v-model="state.params.openai_compression" :disabled="openaiAdvancedLocked()"><option value="">默认</option><option v-for="n in [100,95,90,80,70,60,50,40,30,20,10,0]" :key="n" :value="n">{{ n }}</option></select></label>
+                  <label>背景<select v-model="state.params.openai_background" :disabled="openaiAdvancedLocked()"><option>auto</option><option>opaque</option><option>transparent</option></select></label>
+                  <label>张数 1–10<select v-model.number="state.params.openai_n" :disabled="openaiAdvancedLocked()"><option v-for="n in 10" :key="n" :value="n">{{ n }}</option></select></label>
+                  <label class="upload-btn" :class="{disabled:state.switching || openaiAdvancedLocked() || !state.attachments.some(isImageFile)}">{{ state.attachments.some(isImageFile) ? '选择蒙版' : '添加参考图后可选蒙版' }}<input type="file" accept="image/*" hidden :disabled="state.switching || openaiAdvancedLocked() || !state.attachments.some(isImageFile)" @change="uploadMask($event)"></label>
+                  <label v-if="state.attachments.some(isImageFile) || state.params.openai_mask_path || state.maskUpload" class="wide">蒙版目标参考图
+                    <select v-model="state.params.openai_mask_target" :disabled="state.switching || openaiAdvancedLocked() || !!state.maskUpload" @change="maskTargetChanged">
+                      <option value="">{{ state.params.openai_mask_path || state.maskUpload ? '请选择目标图' : '默认使用首张图片' }}</option>
+                      <option v-for="f in state.attachments.filter(isImageFile)" :key="f.path" :value="f.path">{{ f.name }}{{ f.status==='uploading' ? '（上传中）' : f.status==='failed' ? '（上传失败）' : '' }}</option>
+                    </select>
+                  </label>
+                </template>
+                <label class="wide">System Instruction<textarea rows="2" v-model="state.params.system_instruction"></textarea></label>
+              </div>
+              <div class="preset-row"><input v-model="state.presetName" list="preset-names" placeholder="预设名称"><datalist id="preset-names"><option v-for="(_,name) in state.presets" :key="name" :value="name"></option></datalist><button class="btn small" @click="savePreset">保存预设</button><button class="btn small" @click="loadPreset">载入</button><button class="btn small" @click="deletePreset">删除</button><button class="btn small" @click="loadLastParams">读取上次参数</button><span v-if="state.pixelPreview" class="pixel-preview">{{ state.pixelPreview }}</span></div>
+              <div v-if="openaiAdvancedLocked()" class="warn-text">当前发送方式（Background / Batch）只支持 quality + PNG + 固定 1 张；WebP、压缩率、透明背景、多张与蒙版已重置并禁用，不会静默传给不支持的接口。</div>
+              <small>密钥只随请求进入后端内存，不写 localStorage、SQLite 或 PNG；预设只保存在本机浏览器且不含密钥。Google NB3 采样由任务/思考级别控制，不显示不适用的 temperature/top_k；OpenAI 直连 Images 不显示 Google 采样项。Background 与 Batch 需先在设置里填对应 Key。</small>
+            </details>
+            <div v-if="state.maskUpload || state.params.openai_mask_path" class="mask-status" aria-live="polite">
+              <span v-if="state.maskUpload?.status==='uploading'">蒙版上传中… {{ state.maskUpload.name }}</span>
+              <template v-else-if="state.maskUpload?.status==='failed'">
+                <span class="error-text">蒙版上传失败 · {{ state.maskUpload.name }} {{ state.maskUpload.error }}</span>
+                <button class="btn small" @click="retryMask()">重试</button>
+              </template>
+              <span v-else>蒙版已上传 · {{ state.attachments.find(f=>f.path===state.params.openai_mask_target)?.name || '请在设置中选择目标图' }}</span>
+              <button class="btn ghost small" @click="clearMask()">清除蒙版</button>
+            </div>
+            <textarea class="prompt-input autogrow" v-model="state.params.prompt" :disabled="state.switching" rows="6" :placeholder="state.request_mode==='batch' ? '描述你想生成的画面…（Ctrl+Enter 保存为任务组）' : '描述你想生成的画面…（Ctrl+Enter 发送）'" @input="autoGrow" @keydown.ctrl.enter.prevent="!$event.repeat && !$event.isComposing && !state.loading && !state.switching && !state.mainBusy && !uploadsBlocked('main') && send()"></textarea>
+            <div v-if="attachmentList('main').length" class="attachment-grid" aria-live="polite">
+              <div v-for="f in attachmentList('main')" :key="f.path" class="attachment-item" :class="{failed:f.status==='failed'}">
+                <span v-if="f.status==='uploading'" class="upload-progress">上传中…</span>
+                <div v-else-if="f.status==='failed'" class="upload-error">上传失败 <button class="btn small" @click="retryAttachment('main',f.path)" :aria-label="'重试上传 '+f.name">重试</button><span v-if="f.error">{{ f.error }}</span></div>
+                <img v-else-if="isImageFile(f)" :src="f.url" :alt="f.name"><span v-else class="file-badge">▤</span>
+                <small :title="f.name">{{ f.name }}</small>
+                <button class="attachment-remove" @click="removeAttachment('main',f.path)" :aria-label="'移除 '+f.name" title="移除">×</button>
+              </div>
+            </div>
+            <div class="composer-actions">
+              <label class="upload-btn drop-zone" :class="{disabled:state.switching}" @dragover.prevent @drop.prevent.stop="!state.switching && drop($event,'main')">＋ 添加 / 拖入多张参考图<input type="file" accept="image/*,video/*" multiple hidden :disabled="state.switching" @change="upload($event,'main')"></label>
+              <span class="hint">{{ state.attachments.length ? state.attachments.length+' 个附件' : '支持一次拖入多个图片' }}</span>
+              <span class="spacer"></span>
+              <button class="btn ghost" @click="loadLastParams" title="载入上次发送时保存的生成参数（不自动发送）">读取上次参数</button>
+              <button class="btn ghost" :disabled="state.loading || state.switching || state.mainBusy" @click="newConversation">新会话</button>
+              <button class="btn primary" :disabled="state.loading || state.switching || state.mainBusy || uploadsBlocked('main')" @click="send">{{ state.mainBusy || state.loading ? '处理中…' : (state.request_mode==='batch' ? '保存为任务组' : '发送') }}</button>
+            </div>
+            <div class="cost-box"><div><b>本次预期计价：</b>{{ state.cost }}</div><div v-if="state.pixelPreview" class="pixel-preview">{{ state.pixelPreview }}</div><div v-if="state.ledger" class="ledger">{{ state.ledger }}</div></div>
+          </div>
+        </section>
+        <aside class="history-panel">
+          <div class="panel-heading"><h3>当前会话生成历史</h3><a v-if="state.session.download" :href="state.session.download" class="download">下载 chat.md</a></div>
+          <p class="muted">实时 Markdown 原文 · 附件复制至 exports/session/images</p>
+          <pre class="markdown-view">{{ state.session.markdown || '尚无生成记录' }}</pre>
+          <details class="session-meta"><summary>会话信息</summary><code>{{ state.session.id }}</code></details>
+        </aside>
+      </div>
+
+      <section v-else-if="state.boot && state.view==='png'" class="panel narrow">
+        <h2>PNG 参数读取</h2><p class="muted">拖入或选择 PNG 图片，自动解析 Studio / WebUI 参数及输入参考图，再应用到主页面或智能队列。只解析，不自动发送。</p>
+        <label class="upload-btn drop-zone png-drop-zone" :class="{ 'drag-active': state.pngDragActive }" @dragenter.prevent="state.pngDragActive = true" @dragover.prevent="state.pngDragActive = true" @dragleave.self="state.pngDragActive = false" @drop.prevent.stop="dropPng($event)">＋ 拖入或选择 PNG 文件（松手自动读取参数，仅接受 .png）<input type="file" accept="image/png" hidden @change="uploadPng"></label>
+        <div v-if="state.pngPreviewUrl" class="png-preview-row">
+          <img :src="state.pngPreviewUrl" :alt="state.pngFileName">
+          <div class="grow">
+            <strong>{{ state.pngFileName }}</strong>
+            <div class="muted">{{ state.pngBusy ? '正在读取 PNG 参数…' : state.pngParams ? '参数已就绪，可重新读取或应用。' : '尚无可应用的参数，请重新读取或选择其他 PNG。' }}</div>
+            <label v-if="state.pngReferences.length || state.pngMissingRefs.length" class="check"><input type="checkbox" v-model="state.pngApplyRefs"> 应用参数时同时恢复输入参考图（可直接恢复 {{ pngReadyRefCount() }} 张<template v-if="pngPendingConfirmCount()">，另有 {{ pngPendingConfirmCount() }} 张按名匹配待确认</template>）</label>
+          </div>
+        </div>
+        <div v-if="state.pngReferences.length" class="card">
+          <h3>记录的输入参考图（可直接恢复 {{ pngReadyRefCount() }} 张<template v-if="state.pngReferences.some(r=>r.requires_confirm)"> · 候选待确认 {{ state.pngReferences.filter(r=>r.requires_confirm).length }} 张</template>）</h3>
+          <div v-if="state.pngReferences.some(r=>!r.requires_confirm)" class="attachment-grid">
+            <div v-for="ref in state.pngReferences.filter(r=>!r.requires_confirm)" :key="ref._key" class="attachment-item">
+              <img v-if="ref.exists && ref.url" :src="ref.url" :alt="ref.name">
+              <span v-else class="file-badge">✕</span>
+              <small :title="ref.path">{{ ref.name }}</small>
+              <span v-if="ref.hash_verified" class="tag small-tag ok-tag">哈希校验一致</span>
+            </div>
+          </div>
+          <div v-if="state.pngReferences.some(r=>r.requires_confirm)" class="ref-confirm-list">
+            <div v-for="ref in state.pngReferences.filter(r=>r.requires_confirm)" :key="ref._key" class="ref-confirm-card">
+              <div class="ref-confirm-head">
+                <strong>原记录：{{ ref.requested_name || ref.name }}</strong>
+                <span class="tag small-tag warn-tag">{{ ref.hash_mismatch ? '哈希不一致 · 默认不恢复' : '按文件名匹配 · 默认不恢复' }}</span>
+              </div>
+              <template v-if="!ref.ambiguous && ref.candidates.length <= 1">
+                <div class="ref-cand-single">
+                  <img v-if="ref.url" :src="ref.url" :alt="ref.name">
+                  <div class="grow">
+                    <div><code :title="ref.path">{{ ref.name }}</code> <small v-if="ref.candidates[0]?.size" class="muted">{{ formatBytes(ref.candidates[0].size) }}</small></div>
+                    <label class="check"><input type="checkbox" v-model="ref.confirmed" :disabled="!state.pngApplyRefs"> 确认恢复此候选参考图（未勾选不会随请求发送）</label>
+                  </div>
+                </div>
+              </template>
+              <template v-else>
+                <div class="muted">uploads/ 中存在 {{ ref.candidates.length }} 个同名候选，未自动选择；请手动勾选要恢复的候选图：</div>
+                <div class="ref-cand-list">
+                  <label class="ref-cand-option">
+                    <input type="radio" :name="'png_ref_' + ref._key" value="" :checked="!ref.selectedPath" :disabled="!state.pngApplyRefs" @change="selectPngRefCandidate(ref, '')">
+                    <span>不恢复此参考图（默认）</span>
+                  </label>
+                  <label v-for="cand in ref.candidates" :key="cand.path" class="ref-cand-option">
+                    <input type="radio" :name="'png_ref_' + ref._key" :value="cand.path" :checked="ref.selectedPath === cand.path" :disabled="!state.pngApplyRefs" @change="selectPngRefCandidate(ref, cand.path)">
+                    <img v-if="cand.url" :src="cand.url" :alt="cand.name">
+                    <span class="grow"><code :title="cand.path">{{ cand.name }}</code> <small v-if="cand.size" class="muted">{{ formatBytes(cand.size) }}</small> <span v-if="cand.hash_mismatch" class="tag small-tag warn-tag">哈希不匹配</span></span>
+                  </label>
+                </div>
+              </template>
+            </div>
+          </div>
+        </div>
+        <div v-if="state.pngMissingRefs.length" class="warn-text">以下 {{ state.pngMissingRefs.length }} 张原参考图已不在本机允许目录中，无法自动恢复：{{ state.pngMissingRefs.join('、') }}</div>
+        <div class="button-row">
+          <button class="btn" :disabled="state.pngBusy || !state.pngInputPath" @click="readPng">重新读取参数</button>
+          <button class="btn primary" :disabled="state.pngBusy || !state.pngParams" @click="applyPng">应用到主页面</button>
+          <button class="btn" :disabled="state.pngBusy || !state.pngParams" @click="applyPngToQueue">应用到智能队列</button>
+        </div>
+        <textarea rows="12" readonly :value="state.pngRaw" placeholder="读取后的原始参数会显示在这里"></textarea>
+        <pre v-if="state.pngParams">{{ JSON.stringify(state.pngParams,null,2) }}</pre>
+      </section>
+
+      <section v-else-if="state.boot && state.view==='queue'" class="panel">
+        <div class="section-head"><div><h2>智能队列</h2><p class="muted">先保存任务组并选中它。普通执行和真正的服务端 Batch 是两个入口，Batch 不会重复普通执行。</p></div><button class="btn small" @click="refreshQueue">刷新队列</button></div>
+        <div class="two-col">
+          <div class="card"><div class="panel-heading"><h3>保存新任务组</h3><button class="btn ghost small" @click="loadLastParamsToQueue">读取上次参数</button></div>
+            <label>任务组类型<select v-model="state.queueForm.queue_mode"><option value="repeat">单提示词 · 多次重复抽卡</option><option value="prompts">多提示词任务包（每行一条，各一次）</option></select></label>
+            <label v-if="state.queueForm.queue_mode==='repeat'">Prompt（多行属于同一个提示词）<textarea class="autogrow" rows="5" v-model="state.queueForm.prompt" @input="autoGrow"></textarea></label>
+            <label v-else>多个独立 Prompt（每行一条，不做重复次数、不加随机后缀）<textarea class="autogrow" rows="6" v-model="state.queueForm.prompts" @input="autoGrow"></textarea></label>
+            <label class="upload-btn drop-zone" @dragover.prevent @drop.prevent.stop="drop($event,'queue')">拖入 / 选择参考图（可多张）<input type="file" accept="image/*" multiple hidden @change="upload($event,'queue')"></label>
+            <div v-if="attachmentList('queue').length" class="attachment-grid" aria-live="polite">
+              <div v-for="f in attachmentList('queue')" :key="f.path" class="attachment-item" :class="{failed:f.status==='failed'}">
+                <span v-if="f.status==='uploading'" class="upload-progress">上传中…</span>
+                <div v-else-if="f.status==='failed'" class="upload-error">上传失败 <button class="btn small" @click="retryAttachment('queue',f.path)" :aria-label="'重试上传 '+f.name">重试</button><span v-if="f.error">{{ f.error }}</span></div>
+                <img v-else-if="isImageFile(f)" :src="f.url" :alt="f.name"><span v-else class="file-badge">▤</span>
+                <small :title="f.name">{{ f.name }}</small>
+                <button class="attachment-remove" @click="removeAttachment('queue',f.path)" :aria-label="'移除 '+f.name" title="移除">×</button>
+              </div>
+            </div>
+            <div class="param-grid">
+              <label>模型<select v-model="state.queueForm.model"><option v-for="m in state.boot.models" :key="m.value" :value="m.value">{{ m.label }}</option></select></label>
+              <label v-if="state.queueForm.queue_mode==='repeat'">重复抽卡次数（默认 1）<input type="number" min="1" max="32" v-model.number="state.queueForm.count"></label>
+              <label>宽高比<select v-model="state.queueForm.aspect_ratio"><option v-for="a in queueAspectChoices()" :key="a" :value="a">{{ a }}</option></select></label>
+              <label>尺寸<select v-model="state.queueForm.image_size"><option v-if="!state.queueForm.image_size" value="" disabled>请重新选择尺寸</option><option v-for="s in queueSizeChoices()" :key="s" :value="s">{{ s }}</option></select></label>
+              <label v-if="state.queueForm.queue_mode==='repeat'">重复抽卡差异化<select v-model="state.queueForm.strategy"><option>随机种子扰动</option><option>风格轮换</option><option>仅参数变化</option></select></label>
+              <label v-if="state.queueForm.model==='gemini-nano-banana-3'">NB3 任务<select v-model="state.queueForm.nano_banana_task"><option v-for="t in state.boot.tasks" :key="t">{{ t }}</option></select></label>
+              <label v-if="state.queueForm.model==='gemini-nano-banana-3'">背景<select v-model="state.queueForm.nano_banana_background"><option v-for="t in state.boot.backgrounds" :key="t">{{ t }}</option></select></label>
+              <label v-if="state.queueForm.model==='gemini-nano-banana-3'">思考<select v-model="state.queueForm.nano_banana_thinking"><option v-for="t in state.boot.thinking" :key="t">{{ t }}</option></select></label>
+              <label v-if="state.queueForm.model==='gemini-nano-banana-3'" class="check"><input type="checkbox" v-model="state.queueForm.nano_banana_search_images"> 图片搜索</label>
+              <label v-if="provider(state.queueForm.model)==='Google' && state.queueForm.model!=='gemini-3.1-flash-lite-image' && (state.queueForm.model!=='gemini-nano-banana-3' || state.queueForm.nano_banana_task==='GENERATE')" class="check"><input type="checkbox" v-model="state.queueForm.enable_search"> Google Search</label>
+            </div>
+            <details class="settings-box"><summary>逐项参数数组（可选，逗号分隔）</summary><div class="param-grid">
+              <label>逐项尺寸<input v-model="state.queueForm.array_image_size" placeholder="例如 2K,4K（多提示词包须与行数一致）"></label>
+              <label>逐项宽高比<input v-model="state.queueForm.array_aspect_ratio" placeholder="例如 16:9,1:1"></label>
+              <label>逐项思考级别<input v-model="state.queueForm.array_nano_banana_thinking" placeholder="MINIMAL,HIGH"></label>
+              <label v-if="provider(state.queueForm.model)==='OpenAI'">质量<select v-model="state.queueForm.openai_quality"><option v-for="q in openaiQualityChoices(state.queueForm.model)" :key="q">{{ q }}</option></select></label>
+              <label v-if="provider(state.queueForm.model)==='OpenAI'">格式（Batch 固定 PNG）<select v-model="state.queueForm.openai_format" disabled><option>png</option></select></label>
+              <label v-if="provider(state.queueForm.model)==='OpenAI'">背景（Batch 固定 auto）<select v-model="state.queueForm.openai_background" disabled><option>auto</option></select></label>
+              <label v-if="provider(state.queueForm.model)==='OpenAI'">张数（Batch 固定 1）<select v-model.number="state.queueForm.openai_n" disabled><option :value="1">1</option></select></label>
+            </div></details>
+            <p v-if="provider(state.queueForm.model)==='OpenAI'" class="warn-text">GPT Image Batch 只传 quality 与 PNG 单张；其他即时设置不会静默丢弃，API 会提前 422。蒙版请到主页面即时编辑使用。</p>
+            <p v-if="hasBatchSearch(state.queueForm)" class="warn-text">{{ batchSearchWarning }}</p>
+            <button class="btn primary" :disabled="state.queueBusy || uploadsBlocked('queue')" @click="addGroup">{{ state.queueBusy ? '保存中…' : '保存任务组（只保存，不发送）' }}</button>
+            <p class="muted">使用主页面设置里的 API Key；队列中的 OpenAI GPT Image Batch 只支持无参考图文生图，Google Batch 当前为 GENERATE。</p>
+          </div>
+          <div class="card"><h3>选择已保存任务组</h3>
+            <div v-if="!state.queueData.groups.length" class="empty-small">还没有任务组</div>
+            <label v-for="g in state.queueData.groups" :key="g.id" class="group-row" :class="{selected:state.selectedGroup===g.id}">
+              <input type="radio" :value="g.id" v-model="state.selectedGroup">
+              <span class="group-index">{{ g.display }}</span><span class="grow">
+                <b>{{ g.prompt || '（空提示）' }}</b>
+                <small>{{ g.queue_mode==='prompts' ? '多提示词包' : '重复抽卡' }} · {{ g.total }} 项 · {{ g.status_label }} <template v-if="g.batch_job_id">· 本地任务 {{ g.batch_job_id.slice(0,8) }}</template> <a v-if="g.md_download" :href="g.md_download" class="download" target="_blank" @click.stop>下载 chat.md</a></small>
+                <div class="group-meta-line">{{ groupParamSummary(g) }} · 附件 {{ g.attachment_count || 0 }} 张 · 普通 {{ g.standard_estimate_usd == null ? '待核算' : '≈ $'+Number(g.standard_estimate_usd).toFixed(4) }} / Batch {{ g.estimate_usd == null ? '待核算' : '≈ $'+Number(g.estimate_usd).toFixed(4) }}</div>
+                <div v-if="g.attachments && g.attachments.length" class="mini-attachments" @click.stop>
+                  <a v-for="att in g.attachments" :key="att.path" :href="att.url || null" target="_blank" class="mini-att" :title="att.name"><img v-if="att.exists && att.url" :src="att.url" :alt="att.name"><span>{{ att.name }}</span></a>
+                </div>
+                <div v-if="g.status!=='pending'" class="reconcile-row"><span class="reconcile-pill">已处理 {{ g.processed_count ?? g.done }}/{{ g.total }}</span><span class="reconcile-pill">成功 {{ g.succeeded_count ?? g.done }}</span><span class="reconcile-pill" :class="{warn:(g.failed_count||0)>0}">失败 {{ g.failed_count || 0 }}</span><span class="reconcile-pill" :class="{warn:(g.missing_count||0)>0}">缺失 {{ g.missing_count || 0 }}</span><span class="reconcile-pill">图片 {{ g.result_count || 0 }} 张</span></div>
+                <div v-if="g.batch_job_id || g.batch_remote_status || g.batch_remote_id" class="group-live-status">
+                  <span>远端返回状态：<b>{{ statusLabel(g.batch_remote_status) }}</b> <small v-if="g.batch_remote_status">({{ g.batch_remote_status }})</small></span>
+                  <span v-if="g.batch_remote_id">· 远端 ID <code>{{ g.batch_remote_id }}</code></span>
+                  <span v-if="g.batch_job_status">· 任务状态 {{ statusLabel(g.batch_job_status) }}</span>
+                  <span>· 已查询 {{ g.batch_poll_attempts || 0 }} 次</span>
+                  <span v-if="g.batch_updated_at">· 更新 {{ formatLocalTime(g.batch_updated_at) }}</span>
+                  <span v-if="nextCheckLabel(g)">· {{ nextCheckLabel(g) }}</span>
+                </div>
+                <small v-if="g.batch_summary && g.batch_summary.cost_scope">{{ g.batch_summary.cost_scope }}</small>
+                <small class="error-text" v-if="g.batch_live_error || g.error">{{ g.batch_live_error || g.error }}</small>
+                <details v-if="(g.status==='pending' || !(g.result_count > 0)) && g.item_details && g.item_details.length" class="group-inline-items" @click.stop>
+                  <summary>展开检视 {{ g.item_details.length }} 项参数与提示词（附件 {{ g.attachment_count || 0 }} 张）</summary>
+                  <ol><li v-for="it in g.item_details" :key="it.index"><span class="prompt-cell">{{ it.prompt || '（空提示）' }}</span><small>　{{ it.model }} · {{ it.pixels }} · {{ itemOptionSummary(it) }} · {{ itemPriceLabel(it) }}</small></li></ol>
+                </details>
+              </span>
+            </label>
+            <div class="button-row"><button class="btn" :disabled="!state.selectedGroup || !state.queueData.groups.find(g=>g.id===state.selectedGroup)?.id" @click="queueAction('resume')">启动普通队列</button><button class="btn ghost" @click="queueAction('abort')">中止普通队列</button><button class="btn danger-outline" @click="queueAction('delete')">删除所选</button></div>
+            <div v-if="state.selectedGroup && state.queueData.groups.find(g=>g.id===state.selectedGroup)" class="package-preview"><b>已选任务组明细 · 仅此组执行或提交 Batch</b><template v-for="g in state.queueData.groups.filter(g=>g.id===state.selectedGroup)" :key="g.id"><div class="muted">{{ g.queue_mode==='prompts' ? '多提示词任务包' : '单提示词重复抽卡' }} · 共 {{ g.total }} 项 · {{ groupParamSummary(g) }} · 每项附件 {{ g.attachment_count || 0 }} 张 · 普通队列 {{ g.standard_estimate_usd == null ? '待核算' : '≈ $'+Number(g.standard_estimate_usd).toFixed(4) }} ｜ Batch {{ g.estimate_usd == null ? '待核算' : '≈ $'+Number(g.estimate_usd).toFixed(4) }} <a v-if="g.md_download" :href="g.md_download" class="download" target="_blank">· 下载队列 chat.md</a></div><div v-if="g.system_instruction" class="muted">System：{{ g.system_instruction }}</div><div v-if="g.attachments && g.attachments.length" class="mini-attachments"><a v-for="att in g.attachments" :key="att.path" :href="att.url || null" target="_blank" class="mini-att"><img v-if="att.exists && att.url" :src="att.url" :alt="att.name"><span>{{ att.name }}</span></a></div><ol><li v-for="it in g.item_details" :key="it.index"><span class="prompt-cell">{{ it.prompt }}</span><small>　[{{ statusLabel(it.status) }}] {{ it.model }} · 请求像素 {{ it.pixels }} · {{ itemOptionSummary(it) }} · {{ itemPriceLabel(it) }}</small><small v-if="it.error" class="error-text"> · {{ it.error }}</small></li></ol></template></div>
+            <div class="batch-callout"><b>服务端 Batch · 24h 后台</b><p>只有所选任务组的全部 {{ state.queueData.groups.find(g=>g.id===state.selectedGroup)?.total ?? '所选' }} 项会作为一个 Batch 提交。马上锁定该组，完成结果回写到这个组。</p>
+              <p v-if="selectedBatchHasSearch()" class="warn-text">{{ batchSearchWarning }}</p>
+              <button class="btn primary" :disabled="selectedBatchHasSearch()" @click="submitGroupBatch">提交所选任务组为 Batch</button>
+            </div>
+            <div class="cost-box"><b>本次预期计价：</b>{{ state.cost }}</div>
+          </div>
+        </div>
+        <div class="two-col"><div><h3>队列运行状态与轮询日志</h3><pre class="log-box">{{ state.queueData.log }}</pre></div><div><h3>组关联结果（含 Batch 回写 · 共 {{ state.queueData.gallery.length }} 张）</h3><div class="image-grid"><a v-for="img in state.queueData.gallery" :key="img.path" :href="img.url" target="_blank"><img :src="img.url"></a></div></div></div>
+      </section>
+
+      <section v-else-if="state.boot && state.view==='tasks'" class="panel">
+        <div class="section-head"><div><h2>服务端后台 / 批量 / 计费</h2><p class="muted">Background 每 15 秒查询；Batch 每 60 秒查询。只查询同一任务 ID，不自动重发。</p></div><button class="btn" @click="resumePending">确认并恢复未完成任务</button></div>
+        <div class="two-col">
+          <div class="card"><div class="panel-heading"><h3>提交 Background 任务</h3><button class="btn ghost small" @click="loadLastParamsToTask">读取上次参数</button></div>
+            <label>Prompt<textarea class="autogrow" rows="5" v-model="state.taskForm.prompt" @input="autoGrow"></textarea></label>
+            <label class="upload-btn drop-zone" @dragover.prevent @drop.prevent.stop="drop($event,'task')">拖入 / 选择参考图（可多张）<input type="file" accept="image/*" multiple hidden @change="upload($event,'task')"></label>
+            <div v-if="attachmentList('task').length" class="attachment-grid" aria-live="polite">
+              <div v-for="f in attachmentList('task')" :key="f.path" class="attachment-item" :class="{failed:f.status==='failed'}">
+                <span v-if="f.status==='uploading'" class="upload-progress">上传中…</span>
+                <div v-else-if="f.status==='failed'" class="upload-error">上传失败 <button class="btn small" @click="retryAttachment('task',f.path)" :aria-label="'重试上传 '+f.name">重试</button><span v-if="f.error">{{ f.error }}</span></div>
+                <img v-else-if="isImageFile(f)" :src="f.url" :alt="f.name"><span v-else class="file-badge">▤</span>
+                <small :title="f.name">{{ f.name }}</small>
+                <button class="attachment-remove" @click="removeAttachment('task',f.path)" :aria-label="'移除 '+f.name" title="移除">×</button>
+              </div>
+            </div>
+            <div class="param-grid">
+              <label>模型<select v-model="state.taskForm.model"><option v-for="m in state.boot.models" :key="m.value" :value="m.value">{{ m.label }}</option></select></label>
+              <label>尺寸<select v-model="state.taskForm.image_size"><option v-if="!state.taskForm.image_size" value="" disabled>请重新选择尺寸</option><option v-for="s in taskSizeChoices()" :key="s" :value="s">{{ s }}</option></select></label>
+              <label>宽高比<select v-model="state.taskForm.aspect_ratio"><option v-for="a in taskAspectChoices()" :key="a" :value="a">{{ a }}</option></select></label>
+              <label v-if="state.taskForm.model==='gemini-nano-banana-3'">NB3 任务<select v-model="state.taskForm.nano_banana_task"><option v-for="t in state.boot.tasks" :key="t">{{ t }}</option></select></label>
+              <label v-if="state.taskForm.model==='gemini-nano-banana-3'">背景<select v-model="state.taskForm.nano_banana_background"><option v-for="t in state.boot.backgrounds" :key="t">{{ t }}</option></select></label>
+              <label v-if="state.taskForm.model==='gemini-nano-banana-3'">思考<select v-model="state.taskForm.nano_banana_thinking"><option v-for="t in state.boot.thinking" :key="t">{{ t }}</option></select></label>
+              <label v-if="hasNano(state.taskForm.model) && state.taskForm.enable_search" class="check"><input type="checkbox" v-model="state.taskForm.enable_search"> Google Search（后台需关闭）</label>
+              <label v-if="hasNano(state.taskForm.model) && state.taskForm.nano_banana_search_images" class="check"><input type="checkbox" v-model="state.taskForm.nano_banana_search_images"> 图片搜索（后台需关闭）</label>
+              <label v-if="provider(state.taskForm.model)==='OpenAI'">API 质量<select v-model="state.taskForm.openai_quality"><option v-for="q in openaiQualityChoices(state.taskForm.model)" :key="q">{{ q }}</option></select></label>
+            </div>
+            <details v-if="provider(state.taskForm.model)==='OpenAI'" class="settings-box"><summary>OpenAI Background 说明</summary><small>OpenAI Background 经 Responses 图片工具执行，仅支持 API 质量 + PNG + 固定 1 张（格式/压缩率/背景/多张/蒙版仅用于主页面即时直连）；主线模型由本机 BANANA_OPENAI_HOST_MODEL 配置，界面不暴露。无法拆分的主线 token 费用保持待核算。</small></details>
+            <button class="btn primary" :disabled="state.backgroundBusy || uploadsBlocked('task')" @click="submitBackground">{{ state.backgroundBusy ? '提交中…' : '提交 Background' }}</button>
+            <p class="muted">Google Background 目前仅 NB3；OpenAI 通过 Responses 图片工具执行。批量请先在「智能队列」保存并选择任务组。</p>
+          </div>
+          <div class="card"><h3>手动查询 / 导入远端 ID</h3>
+            <div class="param-grid"><label>供应商<select v-model="state.manual.provider"><option>Google</option><option>OpenAI</option></select></label><label>类型<select v-model="state.manual.mode"><option value="background">Background</option><option value="batch">Batch</option></select></label><label class="wide">远端 ID（可从最近未完成下拉选择）<input v-model="state.manual.remote_id" list="recent-unfinished-remote" placeholder="例如 v1_… / resp_… / batches/… / batch_…"><datalist id="recent-unfinished-remote"><option v-for="job in unfinishedRemoteOptions()" :key="job.id" :value="job.remote_id">{{ job.mode }} · {{ job.model }} · {{ job.id.slice(0,8) }}</option></datalist></label><label class="wide">导入时 PNG 元数据模型<select v-model="state.manual.model"><option v-for="m in state.boot.models" :key="m.value" :value="m.value">{{ m.label }}</option></select></label><label class="check wide"><input type="checkbox" v-model="state.manual.refetch_missing"> 补取本地缺失或损坏的文件</label></div>
+            <button class="btn" @click="manualQuery">只查询 / 下载，不重发</button><p class="muted">从控制台 [RECV]/[TASK_ID] 日志取 ID。手动查询会校验本地图片。勾选补取后，仅修复缺失或损坏的文件，保留正常和暂时不可读的文件，不创建新任务。</p>
+          </div>
+        </div>
+        <div class="cost-box"><b>本次预期计价：</b>{{ state.cost }}<div v-if="state.pixelPreview" class="pixel-preview">{{ state.pixelPreview }}</div><div v-if="state.ledger" class="ledger">{{ state.ledger }}</div></div>
+        <div class="task-list"><div v-if="!state.tasks.length" class="empty-small">尚无后台或批量任务</div>
+          <article v-for="job in state.tasks" :key="job.id" class="task-row">
+            <div class="task-head"><code>{{ job.id.slice(0,8) }}</code><b>{{ job.paused_local ? '本地已暂停查询' : statusLabel(job.status) }}</b><span class="tag">{{ job.mode==='batch'?'Batch':'Background' }}</span><span v-if="job.source==='manual'" class="tag">手动导入</span><span class="muted">{{ job.model }}</span><span class="spacer"></span><span>远端：<b>{{ statusLabel(job.remote_status) }}</b> <small>({{ job.remote_status || '尚无' }})</small></span><button v-if="['creating','submitted','running'].includes(job.status)" class="btn ghost small" @click="stopTask(job)">停止本地查询</button><button v-if="job.paused_local && job.remote_id" class="btn ghost small" @click="resumeStopped(job)">明确恢复查询</button></div>
+            <div class="task-sub"><code>{{ job.remote_id || '尚无远端 ID' }}</code> · 已查询 {{ job.poll_attempts || 0 }} 次 <span v-if="job.updated_at">· 更新 {{ formatLocalTime(job.updated_at) }}</span> · 本地估算 {{ job.actual_usd == null ? (job.estimate_usd == null ? '待核算' : '$'+Number(job.estimate_usd).toFixed(4)) : '$'+Number(job.actual_usd).toFixed(4) }} <span v-if="job.cost_basis">({{ job.cost_basis }})</span> <span v-if="job.prompt">· {{ job.prompt.slice(0,80) }}</span></div>
+            <div v-if="job.summary?.expected || job.local_missing_count > 0 || job.local_corrupt_count > 0 || job.local_unreadable_count > 0" class="reconcile-row"><template v-if="job.summary && job.summary.expected"><span class="reconcile-pill">已处理 {{ job.summary.processed ?? 0 }}/{{ job.summary.expected }}</span><span class="reconcile-pill">成功 {{ job.summary.succeeded ?? 0 }}</span><span class="reconcile-pill" :class="{warn:(job.summary.failed||0)>0}">失败 {{ job.summary.failed ?? 0 }}</span><span class="reconcile-pill" :class="{warn:(job.summary.missing||0)>0}">缺失 {{ job.summary.missing ?? 0 }}</span><span class="reconcile-pill">图片 {{ job.images.length }} 张</span><span v-if="job.summary.cost_scope" class="muted">{{ job.summary.cost_scope }}</span></template>
+              <span v-if="job.local_missing_count > 0" class="reconcile-pill warn">本地缺失 {{ job.local_missing_count }}/{{ job.local_recorded_count }} 张</span>
+              <span v-if="job.local_corrupt_count > 0" class="reconcile-pill warn">本地损坏 {{ job.local_corrupt_count }} 张</span>
+              <span v-if="job.local_missing_count > 0 || job.local_corrupt_count > 0" class="muted">可勾选“补取本地缺失或损坏的文件”后手动查询。</span>
+              <span v-if="job.local_unreadable_count > 0" class="reconcile-pill warn">本地暂时不可读 {{ job.local_unreadable_count }} 张，请检查文件权限或占用后重试。</span>
+            </div>
+            <div v-if="job.error" class="task-error">{{ job.error }}</div>
+            <div v-if="job.images.length" class="image-grid"><a v-for="image in job.images" :key="image.path" :href="image.url" target="_blank"><img :src="image.url"></a></div>
+          </article>
+        </div>
+      </section>
+
+      <section v-else-if="state.boot && state.view==='gif'" class="panel">
+        <div class="section-head"><div><h2>精灵图转 GIF 工具</h2><p class="muted">上传网格排列的精灵图（Sprite Sheet），按行列均匀裁切并导出动态 GIF 到 outputs/gif/。</p></div></div>
+        <div class="two-col">
+          <div class="card"><h3>上传与切分设置</h3>
+            <label class="upload-btn drop-zone" @dragover.prevent @drop.prevent.stop="dropGif($event)">＋ 选择或拖入精灵图（PNG / JPG / WebP）<input type="file" accept="image/*" hidden @change="uploadGif"></label>
+            <div v-if="state.gifForm.url" class="preview-box"><img :src="state.gifForm.url" :alt="state.gifForm.name"></div>
+            <div class="param-grid">
+              <label>行数 (Rows)<input type="number" min="1" max="64" v-model.number="state.gifForm.rows"></label>
+              <label>列数 (Cols)<input type="number" min="1" max="64" v-model.number="state.gifForm.cols"></label>
+              <label>帧率 (FPS)<input type="number" min="1" max="100" step="0.5" v-model.number="state.gifForm.fps" @input="syncGifFromFps"></label>
+              <label>单帧停留 (ms)<input type="number" min="10" max="10000" step="10" v-model.number="state.gifForm.duration" @input="syncGifFromDuration"></label>
+              <label class="check wide"><input type="checkbox" v-model="state.gifForm.loop"> 无限循环播放</label>
+            </div>
+            <p v-if="state.gifForm.duration % 10 !== 0" class="muted">提示：GIF 帧延迟以 10 ms 为步进，请求 {{ state.gifForm.duration }} ms 实际将取整为约 {{ Math.max(10, Math.round(state.gifForm.duration / 10) * 10) }} ms（{{ Number((1000 / Math.max(10, Math.round(state.gifForm.duration / 10) * 10)).toFixed(2)) }} FPS）。</p>
+            <button class="btn primary" :disabled="state.gifForm.busy || !state.gifForm.path" @click="convertGif">{{ state.gifForm.busy ? '转换中…' : '开始转换为 GIF' }}</button>
+          </div>
+          <div class="card"><h3>GIF 预览与导出</h3>
+            <div v-if="state.gifForm.result" class="preview-box"><img :src="state.gifForm.result.url" :alt="state.gifForm.result.filename"></div>
+            <div v-else class="empty-small">转换后的 GIF 动画将在这里预览</div>
+            <div v-if="state.gifForm.result" class="button-row">
+              <a class="btn primary" :href="state.gifForm.result.url" :download="state.gifForm.result.filename">下载 {{ state.gifForm.result.filename }}</a>
+              <span class="muted">共 {{ state.gifForm.result.frames }} 帧 · 单帧 {{ state.gifForm.result.frame_width }}×{{ state.gifForm.result.frame_height }} · 实际 {{ state.gifForm.result.actual_duration ?? state.gifForm.result.duration }} ms（{{ state.gifForm.result.actual_fps ?? Number((1000 / (state.gifForm.result.duration || 100)).toFixed(2)) }} FPS）<template v-if="state.gifForm.result.duration_rounded"> · 已由请求 {{ state.gifForm.result.requested_duration }} ms 取整</template></span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section v-else-if="state.boot && state.view==='optimizer'" class="panel">
+        <div class="section-head"><div><h2>PNG 无损优化</h2><p class="muted">离线 OxiPNG 无损压缩：只重压缩图像像素块，100% 保留生成参数/元数据；仅在手动点击后运行。</p></div><button class="btn small" @click="refreshPngOpt">刷新状态</button></div>
+        <div class="two-col">
+          <div class="card"><h3>扫描设置</h3>
+            <div v-if="state.pngOpt.engine_available === false && state.pngOpt.engine_hint" class="warn-text">{{ state.pngOpt.engine_hint }}</div>
+            <label>要扫描的目录（每行一个，相对路径从 Studio 根目录开始）<textarea rows="3" v-model="state.pngOptForm.folders"></textarea></label>
+            <div class="param-grid">
+              <label class="check wide"><input type="checkbox" v-model="state.pngOptForm.recursive"> 递归扫描子目录</label>
+              <label class="check wide"><input type="checkbox" v-model="state.pngOptForm.unmarked"> 包含没有 Studio 标记的历史 PNG</label>
+              <label class="check wide"><input type="checkbox" v-model="state.pngOptForm.reoptimize"> 重测已优化或无收益的图片</label>
+              <label class="check wide"><input type="checkbox" v-model="state.pngOptForm.watch"> 每 30 秒重新扫描一次</label>
+              <label>并行图片数 (1–3)<input type="number" min="1" max="3" v-model.number="state.pngOptForm.jobs"></label>
+              <label>起始压缩等级 (0–6)<input type="number" min="0" max="6" v-model.number="state.pngOptForm.level"></label>
+              <label>额外探测门限 (秒)<input type="number" min="0" max="600" v-model.number="state.pngOptForm.threshold"></label>
+              <label>极端时限 (秒，0=关闭)<input type="number" min="0" max="3600" v-model.number="state.pngOptForm.hard_limit"></label>
+            </div>
+            <div class="button-row">
+              <button class="btn primary" :disabled="state.pngOpt.active" @click="startPngOpt">开始扫描并优化</button>
+              <button class="btn danger-outline" :disabled="!state.pngOpt.active" @click="stopPngOpt">终止本轮</button>
+            </div>
+          </div>
+          <div class="card"><h3>运行状态 · {{ state.pngOpt.state }}</h3>
+            <div v-if="state.pngOpt.stats" class="stats-grid">
+              <div class="stat-card"><small>已优化</small><strong>{{ state.pngOpt.stats.optimized ?? 0 }}</strong></div>
+              <div class="stat-card"><small>无收益/跳过</small><strong>{{ (state.pngOpt.stats.no_gain ?? 0) + (state.pngOpt.stats.skipped ?? 0) }}</strong></div>
+              <div class="stat-card"><small>累计节省 (MiB)</small><strong>{{ Number((state.pngOpt.stats.saved || 0) / 1048576).toFixed(2) }}</strong></div>
+              <div class="stat-card"><small>等待 / 运行 / 失败</small><strong>{{ state.pngOpt.stats.queued ?? 0 }} / {{ state.pngOpt.stats.running ?? 0 }} / {{ state.pngOpt.stats.failed ?? 0 }}</strong></div>
+            </div>
+            <div v-else class="empty-small">尚未启动本轮优化；点击左侧「开始扫描并优化」手动运行。</div>
+            <div v-if="state.pngOpt.recent && state.pngOpt.recent.length" class="table-wrap">
+              <table class="data-table"><thead><tr><th>文件</th><th>状态</th><th>等级</th><th>节省 MiB</th><th>说明</th></tr></thead>
+                <tbody><tr v-for="(row,idx) in state.pngOpt.recent" :key="idx"><td>{{ row.name }}</td><td>{{ row.state }}</td><td>{{ row.level ?? '-' }}</td><td>{{ row.saved_mib }}</td><td>{{ row.reason }}</td></tr></tbody>
+              </table>
+            </div>
+            <pre class="log-box">{{ state.pngOpt.log || '（尚无优化日志）' }}</pre>
+          </div>
+        </div>
+      </section>
+      <div v-if="!state.boot" class="loading-screen">正在连接本地工作台…</div>
+    </main>
+  </div>
+</div>
+<script type="module" src="/assets/js/app.js"></script>
+<script id="nojs">请启用 JavaScript 使用工作台。</script>
+</body>
+</html>

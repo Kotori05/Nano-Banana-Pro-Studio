@@ -3,27 +3,100 @@ from __future__ import annotations
 import json
 import mimetypes
 import os
+import ssl
 import threading
-from contextlib import nullcontext
+import time
+from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
-from pprint import pprint
 from typing import Any
 from uuid import uuid4
 
+import httpx
+import requests
 from google import genai
 from google.genai import types
 
 from .config import GEMINI_IMAGE_MODELS, NANO_BANANA_2_LITE_MODEL, NANO_BANANA_3_MODEL
+from .diagnostics import event, traced
 from .nano_banana_3 import (
     LOSSLESS_TASKS, build_nano_banana_config, developer_files, generate_lossless_interaction,
-    grounding_links, nano_banana_current_content, nano_banana_media_part,
+    google_api_key, grounding_links, nano_banana_current_content, nano_banana_media_part,
 )
-from .params import GenerationParams, save_last_params, ui_aspect_to_vertex
+from .params import GenerationParams, is_custom_size, save_last_params, suppress_last_params, ui_aspect_to_vertex
 from .openai_images import call_openai_images, is_openai_image_model
-from .png_metadata import save_png_with_parameters
+from .png_metadata import detect_format, save_generated_image
+from .costing import record_sync_estimate
 
 
 IMAGE_MODELS = frozenset(GEMINI_IMAGE_MODELS)
+
+
+# Keep the queue's cancellation check local to this worker and out of serialized
+# generation parameters. Other callers and custom generate() signatures stay unchanged.
+_queue_guard: ContextVar[Callable[[bool], None] | None] = ContextVar("queue_guard", default=None)
+
+
+@contextmanager
+def queue_generation_guard(check: Callable[[bool], None]):
+    token = _queue_guard.set(check)
+    try:
+        yield
+    finally:
+        _queue_guard.reset(token)
+
+
+class GeminiTransportError(RuntimeError):
+    """Gemini's HTTP transport failed before a usable response arrived."""
+
+
+def _gemini_transport_error(exc: Exception) -> tuple[GeminiTransportError, bool] | None:
+    # Requests, urllib3 and HTTPX wrap OpenSSL exceptions differently.
+    pending = [exc]
+    seen = set()
+    interrupted = False
+    while pending:
+        error = pending.pop()
+        if id(error) in seen:
+            continue
+        seen.add(id(error))
+        if isinstance(error, ssl.SSLCertVerificationError):
+            return GeminiTransportError("Gemini TLS 证书验证失败。请检查系统时间、代理和证书配置后重试。"), False
+        if isinstance(error, ssl.SSLEOFError) or (
+            isinstance(error, (ssl.SSLError, httpx.HTTPError, requests.RequestException))
+            and "eof occurred in violation of protocol" in str(error).lower()
+        ):
+            interrupted = True
+        pending.extend(item for item in (
+            error.__cause__, error.__context__, getattr(error, "reason", None), *error.args,
+        ) if isinstance(item, BaseException))
+    if not interrupted:
+        return None
+    if isinstance(exc, httpx.ConnectError):
+        return GeminiTransportError("连接 Gemini 时 TLS 握手中断。已重试一次，请检查网络或代理后再试。"), True
+    return GeminiTransportError("与 Gemini 的 TLS 连接中断，未收到完整响应。请检查网络或代理后手动重试。"), False
+
+
+def _gemini_generate_request(send: Callable[[], types.GenerateContentResponse]) -> types.GenerateContentResponse:
+    guard = _queue_guard.get()
+    for attempt in range(2):
+        if guard:
+            guard(True)
+        try:
+            return send()
+        except (ssl.SSLError, httpx.HTTPError, requests.RequestException) as exc:
+            failure = _gemini_transport_error(exc)
+            if failure is None:
+                raise
+            error, retry_during_connect = failure
+            if not retry_during_connect or attempt:
+                raise error from None
+            event('RETRY', attempt=2, delay_s=0.5, exception=type(exc).__name__, reason='TLS handshake EOF')
+            if guard:
+                guard(False)
+            time.sleep(0.5)
+    raise AssertionError("Unreachable Gemini retry state")
 
 
 class GenerationService:
@@ -62,26 +135,42 @@ class GenerationService:
         openai_api_key: str = "",
         *,
         response_content: dict[str, Any] | None = None,
+        save_last: bool = True,
     ) -> tuple[str, list[str]]:
-        semaphore = self._semaphore
+        guard = _queue_guard.get()
         with self._lock:
+            semaphore = self._semaphore
             self._waiting += 1
-        semaphore.acquire()
-        with self._lock:
-            self._waiting -= 1
-            self._active += 1
+        acquired = False
         try:
-            if is_openai_image_model(params.model_name):
-                return call_openai_images(openai_api_key, params, history_messages or [], user_images or [])
-            if response_content is not None and params.model_name == NANO_BANANA_3_MODEL:
-                return call_gemini_vertex(
-                    api_key, params, history_messages or [], user_images or [], response_content=response_content,
-                )
-            return call_gemini_vertex(api_key, params, history_messages or [], user_images or [])
-        finally:
-            semaphore.release()
+            if guard:
+                while not acquired:
+                    guard(False)
+                    acquired = semaphore.acquire(timeout=0.1)
+            else:
+                acquired = semaphore.acquire()
             with self._lock:
-                self._active -= 1
+                self._waiting -= 1
+                self._active += 1
+            if guard:
+                guard(True)
+            ctx = nullcontext() if save_last else suppress_last_params()
+            with ctx:
+                if is_openai_image_model(params.model_name):
+                    return call_openai_images(openai_api_key, params, history_messages or [], user_images or [])
+                if response_content is not None and params.model_name == NANO_BANANA_3_MODEL:
+                    return call_gemini_vertex(
+                        api_key, params, history_messages or [], user_images or [], response_content=response_content,
+                    )
+                return call_gemini_vertex(api_key, params, history_messages or [], user_images or [])
+        finally:
+            if acquired:
+                semaphore.release()
+            with self._lock:
+                if acquired:
+                    self._active -= 1
+                else:
+                    self._waiting -= 1
                 if not self._active and not self._waiting and self._desired_limit != self._limit:
                     self._apply_limit_locked(self._desired_limit)
 
@@ -147,36 +236,28 @@ def file_to_image_part(path: str) -> types.Part:
         return types.Part.from_bytes(data=handle.read(), mime_type=mime)
 
 
-def _debug_print_send(model_name: str, params: GenerationParams, image_files: list[str], generate_config: Any) -> None:
-    print("\n" + "=" * 80)
-    print("[SEND] Gemini Request")
-    print("Model:", model_name)
-    if params.system_instruction:
-        print("\n[System Instruction]\n", params.system_instruction)
-    if params.prompt:
-        print("\n[User Text]\n", params.prompt)
-    if image_files:
-        print("\n[User Images]")
-        for idx, image in enumerate(image_files):
-            print(f"  [{idx}] {image}")
-    print("\n[Generate Config]")
-    try:
-        pprint(generate_config.model_dump())
-    except Exception:
-        pprint(generate_config)
-    print("=" * 80 + "\n")
+def _debug_print_send(params, contents, config, version):
+    options = config.model_dump(exclude_none=True, exclude={'http_options'})
+    extra = config.http_options.extra_body if config.http_options else {}
+    for key in ('generationConfig', 'tools'):
+        if extra and key in extra:
+            options[key] = extra[key]
+    parts = [part for turn in contents for part in turn.parts or []]
+    event('SEND', api='generateContent', version=version, task=params.nano_banana_task,
+          history_turns=max(0, len(contents) - 1), config=options,
+          text=[p.text for p in contents[-1].parts if p.text] if contents else [],
+          media_count=sum(bool(p.inline_data or p.file_data) for p in parts),
+          inline_bytes=sum(len(p.inline_data.data or b'') for p in parts if p.inline_data))
 
 
-def _debug_print_recv(response: Any) -> None:
-    print("\n" + "=" * 80)
-    print("[RECV] Gemini Response")
-    try:
-        import json
-
-        print(json.dumps(response.model_dump(), ensure_ascii=False, indent=2))
-    except Exception:
-        pprint(response)
-    print("=" * 80 + "\n")
+def _debug_print_recv(response):
+    usage = getattr(response, 'usage_metadata', None)
+    candidates = getattr(response, 'candidates', None) or []
+    event('RECV', response_id=getattr(response, 'response_id', None),
+          model_version=getattr(response, 'model_version', None),
+          finish_reason=[getattr(c, 'finish_reason', None) for c in candidates],
+          usage=usage.model_dump(exclude_none=True) if usage else None,
+          text=[p.text for c in candidates for p in getattr(c.content, 'parts', None) or [] if p.text and not p.thought])
 
 
 def _content_from_message(message: dict[str, Any], *, nano_banana_3: bool = False) -> types.Content | None:
@@ -201,6 +282,7 @@ def _content_from_message(message: dict[str, Any], *, nano_banana_3: bool = Fals
     return types.Content(role=role, parts=parts)
 
 
+@traced('Gemini')
 def call_gemini_vertex(
     api_key: str,
     params: GenerationParams,
@@ -208,14 +290,12 @@ def call_gemini_vertex(
     user_images: list[str],
     *,
     response_content: dict[str, Any] | None = None,
+    save_last: bool = True,
 ) -> tuple[str, list[str]]:
     params = GenerationParams.from_dict(params.public_dict())
     nano_banana_3 = params.model_name == NANO_BANANA_3_MODEL
     if nano_banana_3:
-        api_key = (api_key or "").strip() or next((
-            key for name in ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_API_KEY")
-            if (key := os.environ.get(name, "").strip())
-        ), "")
+        api_key = google_api_key(api_key)
     contents: list[types.Content] = []
     if not nano_banana_3 or params.nano_banana_task == "GENERATE":
         for message in history_messages or []:
@@ -246,23 +326,44 @@ def call_gemini_vertex(
 
     client = create_client(api_key, location="global")
     api_version = "v1" if getattr(client, "vertexai", False) is True else "v1beta"
+    # Persist before file uploads and before the generation call. A dispatched
+    # failure is still the "last parameters" the user should be able to recover.
+    if save_last:
+        save_last_params(params)
     upload_context = developer_files(client, contents) if nano_banana_3 and api_version == "v1beta" else nullcontext(contents)
     try:
+        if nano_banana_3 and is_custom_size(params.image_size) and api_version != "v1":
+            raise ValueError("自定义像素尺寸需要 Vertex AI，请检查 Vertex 项目和认证配置。")
         with upload_context as request_contents:
             if nano_banana_3 and api_version == "v1beta" and params.nano_banana_task in LOSSLESS_TASKS:
-                response = generate_lossless_interaction(api_key, params, request_contents[-1])
+                record_sync_estimate(params, "Google", "standard")
+                response = _gemini_generate_request(
+                    lambda: generate_lossless_interaction(api_key, params, request_contents[-1]),
+                )
             else:
                 if nano_banana_3:
                     generate_config = build_nano_banana_config(params, request_contents[-1], api_version=api_version)
                 else:
                     want_thinking = "thinking" in params.model_name.lower() or "3.1-pro" in params.model_name or "3-flash" in params.model_name
                     generate_config = build_generate_config(params, want_image=params.model_name in IMAGE_MODELS, want_thinking=want_thinking)
-                    _debug_print_send(params.model_name, params, user_images, generate_config)
+                    if params.model_name in IMAGE_MODELS:
+                        output = ({'imageConfig': {'imageOutputOptions': {'mimeType': 'image/png'}}}
+                                  if api_version == 'v1' else {'responseFormat': {'image': {'mimeType': 'IMAGE_PNG'}}})
+                        generate_config.http_options = types.HttpOptions(
+                            api_version=api_version, extra_body={'generationConfig': output},
+                        )
+                _debug_print_send(params, request_contents, generate_config, api_version)
+                record_sync_estimate(params, "Google", "standard")
                 content = request_contents if len(request_contents) > 1 else (request_contents[0] if request_contents else params.prompt)
-                response = client.models.generate_content(model=params.model_name, contents=content, config=generate_config)
-    except ValueError:
+                response = _gemini_generate_request(lambda: client.models.generate_content(
+                    model=params.model_name, contents=content, config=generate_config,
+                ))
+    except (ValueError, GeminiTransportError):
         raise
     except Exception as exc:
+        failure = _gemini_transport_error(exc)
+        if failure:
+            raise GeminiTransportError("准备 Gemini 请求时 TLS 连接失败。请检查网络、代理或证书后重试。") from None
         raise RuntimeError(f"Gemini request failed: {exc}") from exc
     finally:
         if isinstance(client, genai.Client):
@@ -275,7 +376,7 @@ def call_gemini_vertex(
             payload = json.loads(raw_response.body)
             links = grounding_links(payload)
             response = types.GenerateContentResponse.model_validate(payload)
-    else:
+    if not (nano_banana_3 and api_version == 'v1beta' and params.nano_banana_task in LOSSLESS_TASKS):
         _debug_print_recv(response)
     text_chunks: list[str] = []
     generated_images: list[str] = []
@@ -303,7 +404,8 @@ def call_gemini_vertex(
                 history_parts.append(part)
             continue
         inline_data = getattr(part, "inline_data", None)
-        svg = nano_banana_3 and getattr(inline_data, "mime_type", None) == "image/svg+xml"
+        svg = (nano_banana_3 and getattr(inline_data, 'mime_type', None) == 'image/svg+xml'
+               and detect_format(inline_data.data or b'') == 'UNKNOWN')
         if (
             response_content is not None and nano_banana_3
             and not (api_version == "v1beta" and params.nano_banana_task in LOSSLESS_TASKS)
@@ -317,12 +419,16 @@ def call_gemini_vertex(
             out_path = out_dir / f"{file_prefix}_{index:02}.svg"
             out_path.write_bytes(inline_data.data)
             generated_images.append(str(out_path))
-        elif callable(getattr(part, "as_image", None)):
-            image = part.as_image()
-            if image is not None:
-                out_path = out_dir / f"{file_prefix}_{index:02}.png"
-                save_png_with_parameters(image, out_path, params, params.save_png_parameters)
-                generated_images.append(str(out_path))
+        elif inline_data and inline_data.data:
+            api = api_version
+            if nano_banana_3 and api_version == 'v1beta' and params.nano_banana_task in LOSSLESS_TASKS:
+                api = 'v1beta/interactions'
+            out_path = save_generated_image(
+                inline_data.data, out_dir / f'{file_prefix}_{index:02}.png', params,
+                api=api, response_mime=inline_data.mime_type,
+                requested_mime='image/png' if params.model_name in IMAGE_MODELS else 'AUTO',
+            )
+            generated_images.append(str(out_path))
 
     final_text = "\n".join(chunk.strip() for chunk in text_chunks if chunk.strip())
     if nano_banana_3 and not generated_images:
@@ -340,5 +446,4 @@ def call_gemini_vertex(
         final_text += "\n\n**搜索来源**\n" + "\n".join(f"- {link}" for link in links)
     if response_content is not None and history_parts:
         response_content.update(types.Content(role="model", parts=history_parts).model_dump(exclude_none=True))
-    save_last_params(params)
     return final_text, generated_images

@@ -1,6 +1,15 @@
 # 千万不要把你的密钥上传到 GitHub。请确保你的根目录下有这个文件。
 
 ```text
+# Local optimizer runtime, work files and private task history
+/plugins/png_plugin/_vendor/
+/tools/oxipng.exe
+/tools/oxipng
+.oxipng-*/
+*.sqlite3*
+.banana-studio.lock
+*.png.*.part
+
 # 忽略 Python 缓存和虚拟环境
 __pycache__/
 *.pyc
@@ -230,3 +239,10 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Studio local research, benchmarks, deliverables and uploaded scratch
+/bench/
+/research/
+/deliverables/
+/uploads/
+!web/jsconfig.json
