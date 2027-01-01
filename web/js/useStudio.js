@@ -1,6 +1,7 @@
 // @ts-check
 import { nextTick, reactive, watch } from "../vendor/vue.esm-browser.prod.js";
 import { api, assetUrl, plainLedger, uploadFiles } from "./api.js";
+import { useServices } from './services.js';
 
 const NEW_VIEWS = ["主页面", "PNG 参数读取", "智能队列", "后台 / 批量 / 计费", "GIF 工具", "PNG 无损优化"];
 const VIEW_KEYS = new Set(["chat", "png", "queue", "tasks", "gif", "optimizer"]);
@@ -47,6 +48,18 @@ export function useStudio() {
 
   const p = /** @type {Record<string, any>} */ (state.params);
   function provider(model = p.model_name || "") { return String(model).startsWith("gpt-image-") ? "OpenAI" : "Google"; }
+  const svc = useServices(state, provider);
+  const thirdPartyPrice = '仅支持自动即时和普通队列，费用以第三方账单为准。';
+  function applyServiceModel(/** @type {string} */ name, queue = false) {
+    const model = svc.profile(name)?.local_model;
+    if (!model) return;
+    if (queue) Object.assign(state.queueForm, { model, image_size: '1K' });
+    else {
+      Object.assign(p, { model_name: model, image_size: '1K' });
+      state.view = 'chat';
+    }
+    state.status = `已选择 ${model} · 1K，尚未发送。`;
+  }
   function hasNano(model = p.model_name || "") { return model === "gemini-nano-banana-3"; }
   /** @param {any} value @param {boolean} [fallback] */
   function toBool(value, fallback = false) {
@@ -141,6 +154,10 @@ export function useStudio() {
     const history = !taskPage && state.includeHistory;
     const standard = { mode: "standard", error: "" };
     const background = { mode: "background", error: "" };
+    if (svc.custom(provider(model))) {
+      if (explicit || state.request_mode !== 'auto' || history) return {mode:'', error:'自定义服务仅支持自动即时发送，不可携带历史或提交后台 / Batch。'};
+      return {mode:'standard', error:svc.mismatch(model)};
+    }
     if (explicit && history) return { mode: "", error: "Background 不支持携带历史，请切换为自动方式。" };
     if (!hasNano(model)) {
       if (explicit && provider(model) === "Google") return { mode: "", error: "Google Background 仅支持 NB3，请切换为自动方式。" };
@@ -165,11 +182,13 @@ export function useStudio() {
   let costSequence = 0;
   async function refreshCost() {
     const sequence = ++costSequence;
-    if (!state.boot || !state.params.model_name) return;
+    if (!state.boot || !state.params.model_name || state.view === 'services') return;
     if (state.view === "queue") {
       const group = state.queueData.groups.find((/** @type {any} */ item) => item.id === state.selectedGroup);
       state.pixelPreview = "";
-      if (!group) {
+      if (group && svc.stale(group)) state.cost = '服务已更改，请重新保存任务组。';
+      else if (group && svc.custom(svc.owner(group))) state.cost = thirdPartyPrice;
+      else if (!group) {
         state.cost = "选择任务组后分别显示普通队列与 Batch 预估；未选择时不借用主页参数，未知金额显示待核算。";
       } else {
         const stdText = group.standard_estimate_usd == null ? "待核算（以 usage / 账单为准）" : `≈ $${Number(group.standard_estimate_usd).toFixed(4)} USD`;
@@ -180,6 +199,7 @@ export function useStudio() {
     }
     const form = state.view === "tasks" ? state.taskForm : state.params;
     const model = form.model || form.model_name;
+    if (svc.custom(provider(model))) { state.pixelPreview = ''; state.cost = thirdPartyPrice; return; }
     if (state.view === "chat" && state.request_mode === "batch") {
       state.cost = "Batch 尚未提交：主页保存输入后，请在智能队列显式选择已保存任务组并查看该组明细；未知金额显示待核算，不计 standard 价。";
       state.pixelPreview = "";
@@ -632,7 +652,7 @@ export function useStudio() {
     const blankAllowed = hasNano() && ["MASK_EDIT", "UPSCALE"].includes(state.params.nano_banana_task) && state.attachments.length > 0;
     if (!String(state.params.prompt || "").trim() && !state.attachments.length) { state.error = "请输入 Prompt 或上传参考图"; return; }
     if (!String(state.params.prompt || "").trim() && !blankAllowed) { state.error = "此 NB3 任务仍需要 Prompt；可改用 MASK_EDIT / UPSCALE 配附件"; return; }
-    if (state.request_mode === "batch") { await saveMainAsQueue(); return; }
+    if (state.request_mode === "batch" && !svc.custom(provider())) { await saveMainAsQueue(); return; }
     const route = generationRoute();
     if (route.error) { state.error = route.error; return; }
     ++sessionSequence;
@@ -645,7 +665,7 @@ export function useStudio() {
         prompt: state.params.prompt || "", params: { ...state.params }, images: paths(state.attachments),
         include_history: state.includeHistory, session_id: state.session.id,
         request_mode: state.request_mode,
-        google_key: state.googleKey, openai_key: state.openaiKey,
+        ...svc.request(provider()),
       });
       state.session = result.session;
       state.sessionError = "";
@@ -674,7 +694,7 @@ export function useStudio() {
       const result = await api("/api/queue/groups", "POST", {
         queue_mode: "repeat", prompt: state.params.prompt || "", count: 1, strategy: "仅参数变化",
         model: state.params.model_name, params: { ...state.params, model_name: state.params.model_name },
-        images: paths(state.attachments), google_key: state.googleKey, openai_key: state.openaiKey,
+        images: paths(state.attachments), ...svc.request(provider()),
       });
       state.queueData = result;
       if (state.view === "chat" && list === state.attachments && saved === draft()) {
@@ -906,6 +926,8 @@ export function useStudio() {
   }
   async function addGroup() {
     if (state.queueBusy || !checkUploads("queue")) return;
+    const mismatch = svc.mismatch(state.queueForm.model);
+    if (mismatch) { state.error = mismatch; return; }
     if (!String(state.queueForm.image_size || "").trim()) { state.error = "请先重新选择有效尺寸后再保存任务组。"; return; }
     if (state.queueForm.queue_mode === "repeat" && !String(state.queueForm.prompt || "").trim()) { state.error = "请输入重复抽卡 Prompt"; return; }
     const list = state.queueAttachments, removeSent = submittedFiles(list);
@@ -921,7 +943,7 @@ export function useStudio() {
           nano_banana_thinking: state.queueForm.array_nano_banana_thinking,
         },
         prompt: state.queueForm.prompt, images: paths(state.queueAttachments),
-        google_key: state.googleKey, openai_key: state.openaiKey,
+        ...svc.request(provider(state.queueForm.model)),
       });
       state.queueData = result;
       if (list === state.queueAttachments) {
@@ -929,16 +951,17 @@ export function useStudio() {
         if (prompts === promptsRevision) state.queueForm.prompts = "";
         removeSent();
       }
-      state.status = "已保存任务组；未发送。请选择已保存的任务组，再决定启动普通队列或提交 Batch。";
+      state.status = "已保存任务组，尚未发送。请选择已保存的任务组并核对服务地址。";
     } catch (error) { state.error = `保存任务组失败：${String(error)}`; }
     finally { state.queueBusy = false; }
   }
   /** @param {string} action */
   async function queueAction(action) {
     if (!state.selectedGroup) { state.error = "请先选择一个任务组"; return; }
+    if (action === 'resume' && (!svc.group() || svc.stale())) { state.error = '任务组不存在或服务已更改，请重新保存任务组。'; return; }
     try {
       state.queueData = await api(`/api/queue/${encodeURIComponent(state.selectedGroup)}/action`, "POST",
-        { action, concurrency: 1, google_key: state.googleKey, openai_key: state.openaiKey });
+        { action, concurrency: 1, ...(action === 'resume' ? svc.request(svc.owner()) : {}) });
       state.status = action === "resume" ? "已启动普通队列" : action === "abort"
         ? "已请求中止普通队列，已发出的请求可能仍在执行并计费。" : `队列操作：${action}`;
     } catch (error) { state.error = String(error); }
@@ -953,11 +976,12 @@ export function useStudio() {
     return Boolean(group && (hasBatchSearch(group) || group.item_details?.some(hasBatchSearch)));
   }
   async function submitGroupBatch() {
-    if (!state.selectedGroup) { state.error = "请先选择一个已保存的任务组"; return; }
+    if (!state.selectedGroup || !svc.group()) { state.error = "请先选择一个已保存的任务组"; return; }
+    if (svc.stale() || svc.custom(svc.owner())) { state.error = '服务已更改或当前使用自定义服务，不能提交 Batch。'; return; }
     if (selectedBatchHasSearch()) { state.error = batchSearchWarning; return; }
     try {
       const result = await api(`/api/queue/${encodeURIComponent(state.selectedGroup)}/batch`, "POST",
-        { google_key: state.googleKey, openai_key: state.openaiKey });
+        svc.keys(svc.owner()));
       state.queueData = result; state.status = result.message;
     } catch (error) { state.error = `Batch 提交失败：${String(error)}`; }
   }
@@ -985,7 +1009,7 @@ export function useStudio() {
       delete params.model;
       const result = await api("/api/tasks/background", "POST", {
         operation_id: pendingBackground.id, params, prompt: taskForm.prompt, images: paths(state.taskAttachments),
-        google_key: state.googleKey, openai_key: state.openaiKey,
+        ...svc.keys(provider(taskForm.model)),
       });
       state.status = result.message;
       pendingBackground = { snapshot: "", id: "" };
@@ -1047,7 +1071,7 @@ export function useStudio() {
   }
   async function resumePending() {
     try {
-      const result = await api("/api/tasks/resume", "POST", { google_key: state.googleKey, openai_key: state.openaiKey });
+      const result = await api("/api/tasks/resume", "POST", svc.keys());
       state.status = result.message;
       state.startup = result.startup ?? "";
     }
@@ -1055,7 +1079,7 @@ export function useStudio() {
   }
   async function manualQuery() {
     try {
-      const result = await api("/api/tasks/query", "POST", { ...state.manual, google_key: state.googleKey, openai_key: state.openaiKey });
+      const result = await api("/api/tasks/query", "POST", { ...state.manual, ...svc.keys(state.manual.provider) });
       state.status = result.message;
       const current = state.tasks.find((/** @type {any} */ job) => job.id === result.job?.id);
       if (current && result.job.local_verified && current.updated_at === result.job.updated_at) {
@@ -1076,7 +1100,7 @@ export function useStudio() {
   async function resumeStopped(job) {
     try {
       const result = await api(`/api/tasks/${encodeURIComponent(job.id)}/resume-stopped`, "POST",
-        { google_key: state.googleKey, openai_key: state.openaiKey });
+        svc.keys());
       state.status = result.message;
       if (state.session.id) await loadSession();
     } catch (error) { state.error = String(error); }
@@ -1185,7 +1209,7 @@ export function useStudio() {
     state.googleKey.trim() !== "", paths(state.attachments).join("\n"), paths(state.taskAttachments).join("\n"),
     p.openai_format, p.openai_background, p.openai_compression, p.openai_mask_path,
     p.nano_banana_task, state.queueForm.nano_banana_task, state.taskForm.nano_banana_task,
-    state.includeHistory, state.view, state.selectedGroup, state.taskForm.model, state.taskForm.image_size,
+    state.includeHistory, state.view, state.boot?.services, state.selectedGroup, state.taskForm.model, state.taskForm.image_size,
     state.queueForm.model, state.queueForm.image_size, state.queueForm.aspect_ratio,
     state.taskForm.aspect_ratio, state.taskForm.openai_quality, state.taskForm.openai_n], () => {
     if (!state.boot) return;
@@ -1315,8 +1339,9 @@ export function useStudio() {
     if (g.queue_mode === "repeat" && g.strategy) parts.push(`策略 ${g.strategy}`);
     return parts.join(" · ");
   }
-  /** @param {Record<string, any>} item */
-  function itemPriceLabel(item) {
+  /** @param {Record<string, any>} item @param {Record<string, any>} [group] */
+  function itemPriceLabel(item, group = item) {
+    if (group.service_revision && group.service_revision !== 'official') return '普通队列 · 以第三方账单为准';
     const std = item.standard_estimate_usd == null ? "待核算" : `≈ $${Number(item.standard_estimate_usd).toFixed(4)}`;
     const batch = item.estimate_usd == null ? "待核算" : `≈ $${Number(item.estimate_usd).toFixed(4)}`;
     return `普通 ${std} / Batch ${batch}`;
@@ -1328,7 +1353,7 @@ export function useStudio() {
   return {
     state, init, send, newConversation, loadSession, connectEvents, upload, removeAttachment, readPng, uploadPng, dropPng, applyPng,
     selectPngRefCandidate, pngReadyRefCount, pngPendingConfirmCount, formatBytes,
-    hasBatchSearch, selectedBatchHasSearch, batchSearchWarning,
+    hasBatchSearch, selectedBatchHasSearch, batchSearchWarning, svc, applyServiceModel,
     drop, autoGrow, attachmentList, isImageFile, applyPngToQueue, uploadMask, savePreset, loadPreset, deletePreset,
     uploadsBlocked, retryAttachment, retryMask, clearMask, maskTargetChanged, applyCustomSize,
     loadLastParams, loadLastParamsToQueue, loadLastParamsToTask, toggleAutoLoadLast,

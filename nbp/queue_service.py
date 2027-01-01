@@ -230,6 +230,7 @@ class QueueService:
         openai_api_key: str = "",
         *,
         prompts: list[str] | None = None,
+        service_profile: dict[str, Any] | None = None,
     ) -> None:
         if prompts is not None:
             # Explicit multi-prompt package: one line = one independent request.
@@ -285,6 +286,9 @@ class QueueService:
                 params.image_size = canonical_size
                 params.aspect_ratio = canonical_aspect
                 params.normalize()
+                if service_profile is not None:
+                    from .custom_images import validate_custom
+                    validate_custom(service_profile, params, ref_images)
             except Exception as exc:
                 detail = str(exc)
                 if detail.startswith(f"第 {idx + 1} 项"):
@@ -304,6 +308,10 @@ class QueueService:
             )
         group = {
             "id": f"grp_{uuid4().hex[:16]}",
+            "service_revision": service_profile['revision'] if service_profile else 'official',
+            "service_label": (f"{service_profile.get('api_name') or service_profile['provider']} · "
+                              f"{service_profile['base_url']} · {service_profile['model']}"
+                              if service_profile else ('OpenAI 官方' if base_params.model_name.startswith('gpt-image-') else 'Google 官方')),
             "prompt": prompt,
             "status": "pending",
             "done_count": 0,
@@ -453,6 +461,7 @@ class QueueService:
         explicit_openai: bool = False,
         resolved_key: str | None = None,
         concurrency: int | None = None,
+        service_profile: dict[str, Any] | None = None,
     ) -> None:
         """Atomically validate, claim, bind immutable run credentials, and start one group.
 
@@ -475,6 +484,12 @@ class QueueService:
                 )
             model = group["base_params"].model_name
             is_openai = model.startswith("gpt-image-")
+            if group.get('service_revision', 'official') != (service_profile['revision'] if service_profile else 'official'):
+                raise ValueError('服务配置已变化，请核对后重新保存任务组。')
+            if service_profile:
+                from .custom_images import validate_custom
+                for item in group['items']:
+                    validate_custom(service_profile, item['params'], group['ref_images'])
             if resolved_key is not None and not str(resolved_key).strip():
                 if is_openai:
                     raise ValueError("未启动：该 OpenAI 图像模型需要 API Key。请在主页设置填入当前 OpenAI Key 后重试（不会写入 SQLite）。")
@@ -506,15 +521,15 @@ class QueueService:
                 print(f"[WARN] Failed to write initial queue MD: {exc}")
             _save_queue_group_last_params(group)
             runner = threading.Thread(
-                target=self._run_claimed_group, args=(group, run_creds), daemon=True
+                target=self._run_claimed_group, args=(group, run_creds, service_profile), daemon=True
             )
             self._runners.append(runner)
             runner.start()
         self._notify()
 
-    def _run_claimed_group(self, group: dict[str, Any], run_creds: tuple[str, str]) -> None:
+    def _run_claimed_group(self, group: dict[str, Any], run_creds: tuple[str, str], service_profile=None) -> None:
         self._notify()
-        self._run_group(group, run_creds=run_creds)
+        self._run_group(group, run_creds=run_creds, service_profile=service_profile)
 
     def snapshot(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -779,7 +794,7 @@ class QueueService:
             self._notify()
             self._run_group(group)
 
-    def _run_group(self, group: dict[str, Any], run_creds: tuple[str, str] | None = None) -> None:
+    def _run_group(self, group: dict[str, Any], run_creds: tuple[str, str] | None = None, service_profile=None) -> None:
         for item in group["items"]:
             with self._lock:
                 if group.get("skip_group_requested") or group.get("abort_requested") or group["status"] == "canceled":
@@ -787,7 +802,7 @@ class QueueService:
                     continue
                 item["status"] = "running"
                 item["started_at"] = datetime.now().isoformat(timespec="seconds")
-            self._run_item(group, item, run_creds=run_creds)
+            self._run_item(group, item, run_creds=run_creds, service_profile=service_profile)
             with self._lock:
                 item["finished_at"] = datetime.now().isoformat(timespec="seconds")
                 group["done_count"] = len([x for x in group["items"] if x["status"] in TERMINAL_STATUSES])
@@ -826,7 +841,10 @@ class QueueService:
             self._notify()
 
     def _run_item(self, group: dict[str, Any], item: dict[str, Any],
-                  run_creds: tuple[str, str] | None = None) -> None:
+                  run_creds: tuple[str, str] | None = None, service_profile=None) -> None:
+        if group.get('service_revision', 'official') != (service_profile['revision'] if service_profile else 'official'):
+            item.update(status='failed', error='任务组与服务不匹配，未发送。')
+            return
         google_key, openai_key = run_creds if run_creds is not None else (
             group["api_key"], group.get("openai_api_key", "")
         )
@@ -858,6 +876,7 @@ class QueueService:
                 check_dispatch(True)
                 text, images = self.generation_service.generate(
                     google_key, item["params"], [], group["ref_images"], openai_api_key=openai_key,
+                    **({'service_profile': service_profile} if service_profile else {}),
                 )
                 return text, images
 

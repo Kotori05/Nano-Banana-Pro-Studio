@@ -16,11 +16,12 @@
           <span class="nav-icon">{{ item.icon }}</span><span>{{ item.name }}</span>
         </button>
       </nav>
+      <button class="nav-item services-link" :class="{active:state.view==='services'}" @click="state.view='services'"><span class="nav-icon">⚙</span>服务设置</button>
       <div class="sidebar-foot"><span class="dot"></span>FastAPI · Vue ESM<br><small>无需 npm / 构建 · 本地 127.0.0.1</small></div>
     </aside>
 
     <main class="center">
-      <header class="topbar"><h1>{{ nav.find(item => item.key === state.view).name }}</h1><small v-if="state.boot">{{ state.boot.version }}</small><span class="pill" role="status">SSE {{ state.connection }}</span><button v-if="state.connection==='已断开'" class="btn small" @click="connectEvents">重新连接</button></header>
+      <header class="topbar"><h1>{{ nav.find(item => item.key === state.view)?.name || '服务设置' }}</h1><small v-if="state.boot">{{ state.boot.version }}</small><span class="pill" role="status">SSE {{ state.connection }}</span><button v-if="state.connection==='已断开'" class="btn small" @click="connectEvents">重新连接</button></header>
       <details v-if="state.boot?.queue_recovery?.length" class="banner startup">
         <summary>{{ state.boot.queue_recovery.length }} 个历史任务组无法载入，已保留原始记录，未自动发送。展开查看原因</summary>
         <p v-for="group in state.boot.queue_recovery">{{ group.id }} · {{ group.reason }}</p>
@@ -31,7 +32,42 @@
       <div v-if="state.sessionError" class="banner error">{{ state.sessionError }} <button class="link" @click="loadSession">重新读取会话</button></div>
       <div v-if="state.status" class="status-line">{{ state.status }}</div>
 
-      <div v-if="state.boot && state.view==='chat'" class="chat-layout">
+      <section v-if="state.boot && state.view==='services'" class="panel services-page">
+        <h2>模型服务</h2>
+        <p>两家服务独立生效。自定义服务仅支持自动即时和普通队列，禁用历史、后台和 Batch。价格以第三方账单为准。</p>
+        <p class="muted">点击预检测后，本地服务端只读查询，不生成图片。官方模式查询官方模型列表。通用兼容和 Grsai 模式支持手填地址，所选模型与主页一致时也会校验生成参数。浏览器不持久保存密钥，官方密钥不会自动转发给第三方。</p>
+        <div class="service-grid">
+          <article class="card" v-for="d in svc.drafts" :key="d.name">
+            <div class="panel-heading"><h2>{{ d.name }}</h2><span class="pill">{{ svc.custom(d.name) ? '自定义服务' : '官方服务' }}</span></div>
+            <p class="service-note">当前使用 {{ svc.label(d.name) }}<br>官方 TXT · {{ svc.profile(d.name)?.official_file ? '已保存' : '未保存' }}</p>
+            <button v-if="svc.custom(d.name)" class="btn small" @click="applyServiceModel(d.name)">主页选用已保存的模型和 1K</button>
+            <fieldset :disabled="!!svc.busy.action">
+              <label>服务模式<select v-model="d.protocol"><option value="official">官方服务 · 保存本地 TXT</option><option value="compatible">通用兼容 · 手动填写 API 地址</option><option value="grsai">Grsai · 专用协议</option></select></label>
+              <label>本地模型<select v-model="d.local_model"><option v-for="m in svc.models(d.name)" :key="m.value" :value="m.value">{{ m.label }}</option></select></label>
+              <template v-if="d.protocol==='official'">
+                <label>官方默认 API 地址<input type="url" readonly :value="svc.officialUrl(d.name)"></label>
+                <label>{{ d.name }} 官方 API Key<input type="password" autocomplete="new-password" spellcheck="false" v-model="d.official_key" placeholder="请输入新的官方密钥，已存密钥不回显"></label>
+                <p class="warn-text">保存将切换到 {{ d.name }} 官方服务，并在本机项目根目录写入明文 TXT 文件 <b>{{ d.file }}</b>。已有文件会被覆盖。请勿分享该文件或将其提交到代码库。</p>
+                <label class="check"><input type="checkbox" v-model="d.acknowledge">我同意向官方查询模型列表，并在点击保存时将官方密钥明文写入本机 TXT。</label>
+              </template>
+              <template v-else>
+              <p v-if="d.protocol==='compatible'" class="muted">可使用任何兼容 {{ d.name }} 接口的服务。请按服务商文档手填 API 地址和远端模型名。</p>
+              <label>API 名称<input v-model.trim="d.api_name" maxlength="48" autocomplete="off" placeholder="留空时显示服务域名"></label>
+              <label>API 地址（服务根地址）<input v-model="d.base_url" type="url" autocomplete="off" spellcheck="false" placeholder="手动输入服务商提供的地址"></label>
+              <label>专用 API Key<input type="password" autocomplete="new-password" spellcheck="false" v-model="d.api_key" :placeholder="svc.profile(d.name)?.has_key ? '同地址留空沿用，换地址请重新填写' : '请输入第三方专用密钥'"></label>
+              <label>远端模型名<input v-model="d.model" autocomplete="off" spellcheck="false" :placeholder="d.protocol==='grsai' ? (d.name==='Google' ? '例如 nano-banana-3' : '例如 gpt-image-2.6') : '按服务商文档填写准确名称'"></label>
+              <strong class="warn-text" v-if="d.protocol==='grsai'">{{ d.name==='Google' ? 'Grsai 仅支持 1K、2K、4K，请调低 NB3 默认的 8K。' : 'Grsai 建议从 1K 开始。' }}</strong>
+              <label class="check"><input type="checkbox" v-model="d.acknowledge">我信任该地址，同意向其发送专用密钥，并在生成时发送提示词及附件。</label>
+              </template>
+              <p role="status" :class="d.failed || d.unverified ? 'warn-text' : 'muted'">{{ d.token && !svc.checked(d) ? '预检测已过期，请重新检测。' : d.message || '尚未预检测。修改后须重新检测。' }}</p>
+              <button v-if="d.failed && d.protocol!=='official'" class="btn small" @click="svc.run(d,'check',true)">按 1K、1:1 默认参数重新检测</button>
+              <label v-if="d.unverified && svc.checked(d)" class="check"><input type="checkbox" v-model="d.confirm">仍未验证，我确认继续保存。</label>
+              <div class="button-row"><button class="btn" @click="svc.run(d,'check')">只读预检测</button><button class="btn primary" :disabled="!svc.checked(d) || (d.unverified && !d.confirm)" @click="svc.run(d,'save')">{{ d.protocol==='official' ? '保存明文 TXT 并启用官方' : '保存自定义服务' }}</button><button class="btn ghost" @click="svc.run(d,'reset')">恢复默认（保留官方 TXT）</button></div>
+            </fieldset>
+          </article>
+        </div>
+      </section>
+      <div v-else-if="state.boot && state.view==='chat'" class="chat-layout">
         <section class="workspace">
           <div class="message-list" ref="messages">
             <div v-if="!state.session.messages.length" class="empty-chat">
@@ -54,15 +90,16 @@
           </div>
           <div class="composer">
             <div class="composer-title mode-row"><span>工作区参数 <small>仅显示当前模型适用的设置</small></span>
-              <label>发送方式<select v-model="state.request_mode"><option value="auto">自动（按任务和附件选择即时或后台）</option><option value="background">服务端 Background</option><option value="batch">Batch（先保存任务组）</option></select></label>
+              <label>发送方式<select v-model="state.request_mode" :disabled="svc.custom(provider())"><option value="auto">{{ svc.custom(provider()) ? '自动（仅即时）' : '自动（按任务和附件选择即时或后台）' }}</option><option value="background">服务端 Background</option><option value="batch">Batch（先保存任务组）</option></select></label>
             </div>
+            <div v-if="svc.custom(provider())" class="service-note">{{ svc.label(provider()) }} · 第三方计费，不发送官方 Key 和历史。{{ svc.mismatch(state.params.model_name) }} <b v-if="svc.profile(provider()).protocol==='grsai'">{{ provider()==='Google' ? '仅支持 1K / 2K / 4K' : '建议 1K' }}</b> <button class="btn small" @click="applyServiceModel(provider())">切换到绑定模型和 1K</button></div>
             <div class="param-grid">
               <label>模型<select v-model="state.params.model_name"><option v-for="m in state.boot.models" :key="m.value" :value="m.value">{{ m.label }}</option></select></label>
               <label>尺寸<select v-model="state.params.image_size"><option v-if="!state.params.image_size" value="" disabled>请重新选择尺寸</option><option v-for="s in sizeChoices()" :key="s" :value="s">{{ s }}</option></select></label>
               <label class="wide">宽高比<select v-model="state.params.aspect_ratio"><option v-for="a in aspectChoices()" :key="a" :value="a">{{ a }}</option></select></label>
               <template v-if="hasNano()">
                 <label>NB3 任务<select v-model="state.params.nano_banana_task"><option v-for="t in state.boot.tasks" :key="t" :value="t">{{ t }}</option></select></label>
-                <div v-if="state.boot.keys?.vertex && state.params.nano_banana_task==='GENERATE' && state.request_mode==='auto'" class="wide custom-size">
+                <div v-if="!svc.custom(provider()) && state.boot.keys?.vertex && state.params.nano_banana_task==='GENERATE' && state.request_mode==='auto'" class="wide custom-size">
                   <label>自定义像素尺寸<input v-model.trim="state.customSizeDraft" placeholder="例如 1920x1080" @keydown.enter.prevent="!$event.isComposing && applyCustomSize()"></label>
                   <button class="btn" @click="applyCustomSize()">应用尺寸</button>
                 </div>
@@ -72,14 +109,15 @@
               </template>
               <label v-if="provider()==='Google' && (!hasNano() || state.params.nano_banana_task==='GENERATE' || state.params.enable_search)" class="check"><input type="checkbox" v-model="state.params.enable_search"> Google Search</label>
               <label class="check"><input type="checkbox" v-model="state.params.save_png_parameters"> 写入 PNG 参数</label>
-              <label class="check history-toggle"><input type="checkbox" v-model="state.includeHistory"> 携带历史消息（默认关闭）</label>
+              <label class="check history-toggle"><input type="checkbox" v-model="state.includeHistory" :disabled="svc.custom(provider())"> 携带历史消息（默认关闭）</label>
               <p v-if="state.request_mode==='batch' && hasBatchSearch(state.params)" class="warn-text wide">{{ batchSearchWarning }}</p>
               <label class="check"><input type="checkbox" v-model="state.autoLoadLast" @change="toggleAutoLoadLast"> 启动自动读取上次参数</label>
             </div>
             <details class="settings-box"><summary>设置：API Key · {{ provider()==='OpenAI' ? 'GPT Image 选项 · System' : (hasNano() ? 'System' : '采样 · System') }} · 预设</summary>
               <div class="param-grid">
-                <label v-if="provider()==='Google'">Google API Key<input type="password" v-model="state.googleKey" placeholder="留空使用环境变量 / 本地 Key 文件"></label>
-                <label v-if="provider()==='OpenAI'">OpenAI API Key<input type="password" v-model="state.openaiKey" placeholder="留空使用环境变量 / OPENAI_API_KEY.txt"></label>
+                <button v-if="svc.custom(provider())" class="btn small" @click="state.view='services'">管理自定义服务密钥</button>
+                <label v-else-if="provider()==='Google'">Google 官方 API Key<input type="password" autocomplete="new-password" v-model="state.googleKey" placeholder="留空使用环境变量 / 本地 Key 文件"></label>
+                <label v-else>OpenAI 官方 API Key<input type="password" autocomplete="new-password" v-model="state.openaiKey" placeholder="留空使用环境变量 / OPENAI_API_KEY.txt"></label>
                 <template v-if="provider()==='Google' && !hasNano()">
                   <label>temperature<input type="number" step="0.05" min="0" max="2" v-model.number="state.params.temperature"></label>
                   <label>top_p<input type="number" step="0.01" min="0" max="1" v-model.number="state.params.top_p"></label>
@@ -104,7 +142,7 @@
               </div>
               <div class="preset-row"><input v-model="state.presetName" list="preset-names" placeholder="预设名称"><datalist id="preset-names"><option v-for="(_,name) in state.presets" :key="name" :value="name"></option></datalist><button class="btn small" @click="savePreset">保存预设</button><button class="btn small" @click="loadPreset">载入</button><button class="btn small" @click="deletePreset">删除</button><button class="btn small" @click="loadLastParams">读取上次参数</button><span v-if="state.pixelPreview" class="pixel-preview">{{ state.pixelPreview }}</span></div>
               <div v-if="openaiAdvancedLocked()" class="warn-text">当前发送方式（Background / Batch）只支持 quality + PNG + 固定 1 张；WebP、压缩率、透明背景、多张与蒙版已重置并禁用，不会静默传给不支持的接口。</div>
-              <small>密钥只随请求进入后端内存，不写 localStorage、SQLite 或 PNG；预设只保存在本机浏览器且不含密钥。Google NB3 采样由任务/思考级别控制，不显示不适用的 temperature/top_k；OpenAI 直连 Images 不显示 Google 采样项。Background 与 Batch 需先在设置里填对应 Key。</small>
+              <small>主页填写的官方密钥只随请求进入后端内存，预设只保存在本机浏览器且不含密钥。自定义密钥由服务设置单独管理。</small>
             </details>
             <div v-if="state.maskUpload || state.params.openai_mask_path" class="mask-status" aria-live="polite">
               <span v-if="state.maskUpload?.status==='uploading'">蒙版上传中… {{ state.maskUpload.name }}</span>
@@ -131,6 +169,7 @@
               <span class="spacer"></span>
               <button class="btn ghost" @click="loadLastParams" title="载入上次发送时保存的生成参数（不自动发送）">读取上次参数</button>
               <button class="btn ghost" :disabled="state.loading || state.switching || state.mainBusy" @click="newConversation">新会话</button>
+              <span class="api-destination" :title="svc.label(provider())">API · {{ svc.apiName(provider()) }}</span>
               <button class="btn primary" :disabled="state.loading || state.switching || state.mainBusy || uploadsBlocked('main')" @click="send">{{ state.mainBusy || state.loading ? '处理中…' : (state.request_mode==='batch' ? '保存为任务组' : '发送') }}</button>
             </div>
             <div class="cost-box"><div><b>本次预期计价：</b>{{ state.cost }}</div><div v-if="state.pixelPreview" class="pixel-preview">{{ state.pixelPreview }}</div><div v-if="state.ledger" class="ledger">{{ state.ledger }}</div></div>
@@ -247,8 +286,10 @@
             </div></details>
             <p v-if="provider(state.queueForm.model)==='OpenAI'" class="warn-text">GPT Image Batch 只传 quality 与 PNG 单张；其他即时设置不会静默丢弃，API 会提前 422。蒙版请到主页面即时编辑使用。</p>
             <p v-if="hasBatchSearch(state.queueForm)" class="warn-text">{{ batchSearchWarning }}</p>
+            <span class="api-destination">API · {{ svc.apiName(provider(state.queueForm.model)) }}</span>
             <button class="btn primary" :disabled="state.queueBusy || uploadsBlocked('queue')" @click="addGroup">{{ state.queueBusy ? '保存中…' : '保存任务组（只保存，不发送）' }}</button>
-            <p class="muted">使用主页面设置里的 API Key；队列中的 OpenAI GPT Image Batch 只支持无参考图文生图，Google Batch 当前为 GENERATE。</p>
+            <p class="service-note" v-if="svc.custom(provider(state.queueForm.model))">{{ svc.label(provider(state.queueForm.model)) }} · 仅普通队列，第三方计费，不发送官方 Key。{{ svc.mismatch(state.queueForm.model) }} <b v-if="svc.profile(provider(state.queueForm.model)).protocol==='grsai'">{{ provider(state.queueForm.model)==='Google' ? '仅支持 1K / 2K / 4K' : '建议 1K' }}</b> <button class="btn small" @click="applyServiceModel(provider(state.queueForm.model), true)">切换到绑定模型和 1K</button></p>
+            <p v-else class="muted">使用主页面设置里的官方 API Key。OpenAI GPT Image Batch 只支持无参考图文生图，Google Batch 当前为 GENERATE。</p>
           </div>
           <div class="card"><h3>选择已保存任务组</h3>
             <div v-if="!state.queueData.groups.length" class="empty-small">还没有任务组</div>
@@ -256,8 +297,9 @@
               <input type="radio" :value="g.id" v-model="state.selectedGroup">
               <span class="group-index">{{ g.display }}</span><span class="grow">
                 <b>{{ g.prompt || '（空提示）' }}</b>
+                <small class="service-note">{{ g.service_label || '官方服务' }} · 版本 {{ g.service_revision || 'official' }} <b v-if="svc.stale(g)">服务已更改，请重新保存组。</b></small>
                 <small>{{ g.queue_mode==='prompts' ? '多提示词包' : '重复抽卡' }} · {{ g.total }} 项 · {{ g.status_label }} <template v-if="g.batch_job_id">· 本地任务 {{ g.batch_job_id.slice(0,8) }}</template> <a v-if="g.md_download" :href="g.md_download" class="download" target="_blank" @click.stop>下载 chat.md</a></small>
-                <div class="group-meta-line">{{ groupParamSummary(g) }} · 附件 {{ g.attachment_count || 0 }} 张 · 普通 {{ g.standard_estimate_usd == null ? '待核算' : '≈ $'+Number(g.standard_estimate_usd).toFixed(4) }} / Batch {{ g.estimate_usd == null ? '待核算' : '≈ $'+Number(g.estimate_usd).toFixed(4) }}</div>
+                <div class="group-meta-line">{{ groupParamSummary(g) }} · 附件 {{ g.attachment_count || 0 }} 张 · {{ itemPriceLabel(g, g) }}</div>
                 <div v-if="g.attachments && g.attachments.length" class="mini-attachments" @click.stop>
                   <a v-for="att in g.attachments" :key="att.path" :href="att.url || null" target="_blank" class="mini-att" :title="att.name"><img v-if="att.exists && att.url" :src="att.url" :alt="att.name"><span>{{ att.name }}</span></a>
                 </div>
@@ -274,13 +316,14 @@
                 <small class="error-text" v-if="g.batch_live_error || g.error">{{ g.batch_live_error || g.error }}</small>
                 <details v-if="(g.status==='pending' || !(g.result_count > 0)) && g.item_details && g.item_details.length" class="group-inline-items" @click.stop>
                   <summary>展开检视 {{ g.item_details.length }} 项参数与提示词（附件 {{ g.attachment_count || 0 }} 张）</summary>
-                  <ol><li v-for="it in g.item_details" :key="it.index"><span class="prompt-cell">{{ it.prompt || '（空提示）' }}</span><small>　{{ it.model }} · {{ it.pixels }} · {{ itemOptionSummary(it) }} · {{ itemPriceLabel(it) }}</small></li></ol>
+                  <ol><li v-for="it in g.item_details" :key="it.index"><span class="prompt-cell">{{ it.prompt || '（空提示）' }}</span><small>　{{ it.model }} · {{ it.pixels }} · {{ itemOptionSummary(it) }} · {{ itemPriceLabel(it, g) }}</small></li></ol>
                 </details>
               </span>
             </label>
-            <div class="button-row"><button class="btn" :disabled="!state.selectedGroup || !state.queueData.groups.find(g=>g.id===state.selectedGroup)?.id" @click="queueAction('resume')">启动普通队列</button><button class="btn ghost" @click="queueAction('abort')">中止普通队列</button><button class="btn danger-outline" @click="queueAction('delete')">删除所选</button></div>
-            <div v-if="state.selectedGroup && state.queueData.groups.find(g=>g.id===state.selectedGroup)" class="package-preview"><b>已选任务组明细 · 仅此组执行或提交 Batch</b><template v-for="g in state.queueData.groups.filter(g=>g.id===state.selectedGroup)" :key="g.id"><div class="muted">{{ g.queue_mode==='prompts' ? '多提示词任务包' : '单提示词重复抽卡' }} · 共 {{ g.total }} 项 · {{ groupParamSummary(g) }} · 每项附件 {{ g.attachment_count || 0 }} 张 · 普通队列 {{ g.standard_estimate_usd == null ? '待核算' : '≈ $'+Number(g.standard_estimate_usd).toFixed(4) }} ｜ Batch {{ g.estimate_usd == null ? '待核算' : '≈ $'+Number(g.estimate_usd).toFixed(4) }} <a v-if="g.md_download" :href="g.md_download" class="download" target="_blank">· 下载队列 chat.md</a></div><div v-if="g.system_instruction" class="muted">System：{{ g.system_instruction }}</div><div v-if="g.attachments && g.attachments.length" class="mini-attachments"><a v-for="att in g.attachments" :key="att.path" :href="att.url || null" target="_blank" class="mini-att"><img v-if="att.exists && att.url" :src="att.url" :alt="att.name"><span>{{ att.name }}</span></a></div><ol><li v-for="it in g.item_details" :key="it.index"><span class="prompt-cell">{{ it.prompt }}</span><small>　[{{ statusLabel(it.status) }}] {{ it.model }} · 请求像素 {{ it.pixels }} · {{ itemOptionSummary(it) }} · {{ itemPriceLabel(it) }}</small><small v-if="it.error" class="error-text"> · {{ it.error }}</small></li></ol></template></div>
-            <div class="batch-callout"><b>服务端 Batch · 24h 后台</b><p>只有所选任务组的全部 {{ state.queueData.groups.find(g=>g.id===state.selectedGroup)?.total ?? '所选' }} 项会作为一个 Batch 提交。马上锁定该组，完成结果回写到这个组。</p>
+            <p v-if="svc.group()" class="service-note">当前 API · {{ svc.label(svc.owner()) }} <b v-if="svc.stale()">服务已更改，请重新保存组。</b></p>
+            <div class="button-row"><button class="btn" :disabled="!svc.group() || svc.stale()" @click="queueAction('resume')">启动普通队列</button><button class="btn ghost" @click="queueAction('abort')">中止普通队列</button><button class="btn danger-outline" @click="queueAction('delete')">删除所选</button></div>
+            <div v-if="state.selectedGroup && state.queueData.groups.find(g=>g.id===state.selectedGroup)" class="package-preview"><b>已选任务组明细 · 仅此组执行或提交 Batch</b><template v-for="g in state.queueData.groups.filter(g=>g.id===state.selectedGroup)" :key="g.id"><div class="muted">{{ g.queue_mode==='prompts' ? '多提示词任务包' : '单提示词重复抽卡' }} · 共 {{ g.total }} 项 · {{ groupParamSummary(g) }} · 每项附件 {{ g.attachment_count || 0 }} 张 · {{ itemPriceLabel(g, g) }} <a v-if="g.md_download" :href="g.md_download" class="download" target="_blank">· 下载队列 chat.md</a></div><div v-if="g.system_instruction" class="muted">System：{{ g.system_instruction }}</div><div v-if="g.attachments && g.attachments.length" class="mini-attachments"><a v-for="att in g.attachments" :key="att.path" :href="att.url || null" target="_blank" class="mini-att"><img v-if="att.exists && att.url" :src="att.url" :alt="att.name"><span>{{ att.name }}</span></a></div><ol><li v-for="it in g.item_details" :key="it.index"><span class="prompt-cell">{{ it.prompt }}</span><small>　[{{ statusLabel(it.status) }}] {{ it.model }} · 请求像素 {{ it.pixels }} · {{ itemOptionSummary(it) }} · {{ itemPriceLabel(it, g) }}</small><small v-if="it.error" class="error-text"> · {{ it.error }}</small></li></ol></template></div>
+            <div v-if="!svc.stale() && !svc.custom(svc.owner())" class="batch-callout"><b>服务端 Batch · 24h 后台</b><p>只有所选任务组的全部 {{ state.queueData.groups.find(g=>g.id===state.selectedGroup)?.total ?? '所选' }} 项会作为一个 Batch 提交。马上锁定该组，完成结果回写到这个组。</p>
               <p v-if="selectedBatchHasSearch()" class="warn-text">{{ batchSearchWarning }}</p>
               <button class="btn primary" :disabled="selectedBatchHasSearch()" @click="submitGroupBatch">提交所选任务组为 Batch</button>
             </div>
@@ -317,10 +360,13 @@
               <label v-if="provider(state.taskForm.model)==='OpenAI'">API 质量<select v-model="state.taskForm.openai_quality"><option v-for="q in openaiQualityChoices(state.taskForm.model)" :key="q">{{ q }}</option></select></label>
             </div>
             <details v-if="provider(state.taskForm.model)==='OpenAI'" class="settings-box"><summary>OpenAI Background 说明</summary><small>OpenAI Background 经 Responses 图片工具执行，仅支持 API 质量 + PNG + 固定 1 张（格式/压缩率/背景/多张/蒙版仅用于主页面即时直连）；主线模型由本机 BANANA_OPENAI_HOST_MODEL 配置，界面不暴露。无法拆分的主线 token 费用保持待核算。</small></details>
-            <button class="btn primary" :disabled="state.backgroundBusy || uploadsBlocked('task')" @click="submitBackground">{{ state.backgroundBusy ? '提交中…' : '提交 Background' }}</button>
+            <p class="service-note" v-if="svc.custom(provider(state.taskForm.model))">{{ svc.label(provider(state.taskForm.model)) }} 不支持后台任务。手动查询与恢复仅适用于既有官方任务。</p>
+            <span class="api-destination">API · {{ svc.apiName(provider(state.taskForm.model)) }}</span>
+            <button class="btn primary" :disabled="svc.custom(provider(state.taskForm.model)) || state.backgroundBusy || uploadsBlocked('task')" @click="submitBackground">{{ state.backgroundBusy ? '提交中…' : '提交 Background' }}</button>
             <p class="muted">Google Background 目前仅 NB3；OpenAI 通过 Responses 图片工具执行。批量请先在「智能队列」保存并选择任务组。</p>
           </div>
           <div class="card"><h3>手动查询 / 导入远端 ID</h3>
+            <span class="api-destination">查询 API · {{ state.manual.provider }} 官方</span>
             <div class="param-grid"><label>供应商<select v-model="state.manual.provider"><option>Google</option><option>OpenAI</option></select></label><label>类型<select v-model="state.manual.mode"><option value="background">Background</option><option value="batch">Batch</option></select></label><label class="wide">远端 ID（可从最近未完成下拉选择）<input v-model="state.manual.remote_id" list="recent-unfinished-remote" placeholder="例如 v1_… / resp_… / batches/… / batch_…"><datalist id="recent-unfinished-remote"><option v-for="job in unfinishedRemoteOptions()" :key="job.id" :value="job.remote_id">{{ job.mode }} · {{ job.model }} · {{ job.id.slice(0,8) }}</option></datalist></label><label class="wide">导入时 PNG 元数据模型<select v-model="state.manual.model"><option v-for="m in state.boot.models" :key="m.value" :value="m.value">{{ m.label }}</option></select></label><label class="check wide"><input type="checkbox" v-model="state.manual.refetch_missing"> 补取本地缺失或损坏的文件</label></div>
             <button class="btn" @click="manualQuery">只查询 / 下载，不重发</button><p class="muted">从控制台 [RECV]/[TASK_ID] 日志取 ID。手动查询会校验本地图片。勾选补取后，仅修复缺失或损坏的文件，保留正常和暂时不可读的文件，不创建新任务。</p>
           </div>

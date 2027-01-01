@@ -1,6 +1,6 @@
 # Nano Banana Pro Studio user guide
 
-**2026.12.29-rc10** · [Home](README.md) · [中文](README.zh-CN.md) · [Release notes](docs/RELEASE.md)
+**3.0.0** · [Home](README.md) · [中文](README.zh-CN.md) · [Release notes](docs/RELEASE.md)
 
 The default FastAPI and Vue 3 workbench serves its frontend locally. Image generation and editing send prompts and selected inputs to your provider and may incur charges. Try saving a queue draft, reading PNG metadata, making a GIF or optimizing PNGs locally before using a paid API.
 
@@ -22,6 +22,8 @@ Stop the service with Ctrl+C before using `.\.venv\Scripts\python.exe launch.py 
 Use the tested constraints above for regular installations. Omit `-c requirements-win-py310.lock.txt` only to test alternative dependency versions.
 
 ## Choose credentials
+
+Open **服务设置** at the bottom left. Choose a mode independently for Google and OpenAI. Official mode checks the selected model before you can explicitly overwrite the corresponding plaintext TXT in the project root. Keep these files private. Compatible mode accepts a custom HTTPS base URL, a dedicated key and a remote model name for Gemini generateContent or OpenAI Images. Grsai has a separate adapter. Custom services support direct generation and regular queues only. Windows encrypts custom credentials with current-user DPAPI. Read-only checks never generate an image and cannot guarantee paid access. [Illustrated guide](docs/操作指南.md)
 
 Select a model and open Settings (设置) on the main page to enter the corresponding API key. The queue and background tasks can use it too. Alternatively, configure credentials before starting the service. Store key text files in the project root as plain text without quotes.
 

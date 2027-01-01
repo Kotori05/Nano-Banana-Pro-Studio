@@ -1,6 +1,14 @@
 # Nano Banana Pro Studio
 
-**2026.12.29-rc10** · Windows x64 候选版 · [中文指南](README.zh-CN.md) · [English guide](README.en-US.md) · [发行说明](docs/RELEASE.md)
+**第一次使用新版界面？** 打开[新界面图文操作指南](docs/操作指南.md)，可先练习保存一组草稿，无需 API Key。指南也介绍了参考图、蒙版、批量任务和断线找回。
+
+**3.0.0** · Windows x64 · [中文指南](README.zh-CN.md) · [English guide](README.en-US.md) · [发行说明](docs/RELEASE.md)
+
+## 配置服务
+
+点击左下角 **服务设置**，分别设置 Google 和 OpenAI。官方模式允许在预检测通过后将密钥保存为项目根目录的明文 TXT。选择 **通用兼容** 可手动填写服务地址、专用 Key 和远端模型名。另有 Grsai 专用协议。详见[设置与预检测](docs/操作指南.md#服务设置与预检测)。
+
+![服务设置中的官方与通用兼容模式](docs/images/settings.png)
 
 Banana Studio 在本机运行 FastAPI + Vue 3 工作台。可用 Gemini 或 OpenAI GPT Image 生成、编辑图片，保存队列草稿，跟踪远端任务，并在本机读取 PNG 参数、制作 GIF 和优化 PNG。**生图会把提示词及选中的素材发送给供应商，可能产生费用。**
 

@@ -1,6 +1,8 @@
 # Web 工作台使用与升级手册
 
-**2026.12.29-rc10** · [安装与凭据](../README.zh-CN.md) · [English](../README.en-US.md) · [后台任务与计费](ASYNC-BILLING.md) · [发行说明](RELEASE.md)
+**3.0.0** · [安装与凭据](../README.zh-CN.md) · [English](../README.en-US.md) · [后台任务与计费](ASYNC-BILLING.md) · [发行说明](RELEASE.md)
+
+左下角新增[服务设置与预检测](操作指南.md#服务设置与预检测)。自定义地址按服务类别单独启用，只支持 Web 主页面即时生成与普通队列。升级时请单独保护官方 TXT 及状态目录下的 `service_settings.dpapi`。后者绑定 Windows 用户，加密文件无法在另一台电脑直接复用，请在新设备重新配置。
 
 ## 启动和本机检查
 

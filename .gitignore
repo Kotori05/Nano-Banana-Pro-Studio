@@ -8,6 +8,8 @@
 .oxipng-*/
 *.sqlite3*
 .banana-studio.lock
+*.dpapi
+.studio-key-*.part
 *.png.*.part
 
 # 忽略 Python 缓存和虚拟环境

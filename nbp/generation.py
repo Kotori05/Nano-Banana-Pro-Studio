@@ -136,6 +136,7 @@ class GenerationService:
         *,
         response_content: dict[str, Any] | None = None,
         save_last: bool = True,
+        service_profile: dict[str, Any] | None = None,
     ) -> tuple[str, list[str]]:
         guard = _queue_guard.get()
         with self._lock:
@@ -156,6 +157,9 @@ class GenerationService:
                 guard(True)
             ctx = nullcontext() if save_last else suppress_last_params()
             with ctx:
+                if service_profile is not None:
+                    from .custom_images import generate_custom
+                    return generate_custom(service_profile, params, user_images or [], history_messages or [])
                 if is_openai_image_model(params.model_name):
                     return call_openai_images(openai_api_key, params, history_messages or [], user_images or [])
                 if response_content is not None and params.model_name == NANO_BANANA_3_MODEL:

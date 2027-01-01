@@ -21,6 +21,25 @@ nav { display: flex; flex-direction: column; gap: 5px; }
 .nav-item.active { background: #4b68ec; color: white; box-shadow: 0 4px 15px rgba(40,62,185,.35); }
 .nav-icon { width: 18px; text-align: center; font-size: 15px; }
 .sidebar-foot { margin-top: auto; color: #8997ad; font-size: 11px; padding: 0 9px; line-height: 1.6; } .sidebar-foot small { color: #67768e; font-size: 10px; } .dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: #59d5ac; margin-right: 5px; }
+.sidebar { overflow-y:auto; }
+.sidebar .services-link { margin-top:auto; }
+.services-link + .sidebar-foot { margin-top:0; }
+.service-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr)); gap:16px; max-width:1100px; }
+.service-grid .card { min-width:0; overflow-wrap:anywhere; }
+.service-grid fieldset { margin:14px 0 0; padding:0; border:none; display:grid; gap:12px; min-width:0; }
+.service-grid label:not(.check) { display:grid; gap:5px; min-width:0; }
+.service-grid :is(input:not([type=checkbox]),select) { width:100%; min-width:0; }
+.service-grid .check { white-space:normal; align-items:flex-start; line-height:1.55; }
+.service-grid p { margin:6px 0; line-height:1.55; }
+.service-note { display:block; overflow-wrap:anywhere; white-space:normal; padding:7px 10px; border-radius:8px; background:var(--accent-soft); color:#344891; font-size:12px; line-height:1.6; }
+@media (max-width:720px) {
+  .app-shell .sidebar { flex-direction:row; }
+  .sidebar nav { min-width:0; flex:1; }
+  .sidebar .nav-item { width:auto; }
+  .sidebar .services-link { margin:0; background-color:#354259; }
+  .sidebar .services-link.active { background:var(--accent); }
+  .panel.services-page { padding:8px 12px 30px; }
+}
 .center { min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
 .topbar { display: flex; align-items: center; justify-content: space-between; padding: 10px 20px 6px; }
 .topbar h1 { margin: 0; font-size: 18px; letter-spacing: -.3px; } .pill { border: 1px solid #cbdbe5; background: #edf4f7; color: #3a6676; border-radius: 99px; padding: 3px 9px; font-size: 11px; }
@@ -98,6 +117,7 @@ label { display: flex; flex-direction: column; gap: 4px; color: #536079; font-si
 .mask-status span { flex: 1 1 140px; overflow-wrap: anywhere; }
 .upload-btn.disabled { opacity: .6; cursor: not-allowed; }
 .composer-actions { flex-wrap: wrap; }
+.api-destination { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; padding: 5px 9px; border-radius: 8px; background: #e8f4f3; color: #155e59; font-size: 12px; font-weight: 600; overflow-wrap: anywhere; }
 .custom-size { display: flex; align-items: end; gap: 6px; }
 .custom-size label { flex: 1; min-width: 0; }
 .preset-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 8px 0 4px; }

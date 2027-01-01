@@ -33,13 +33,15 @@ import httpx
 from PIL import Image
 
 from .config import (
-    ASPECT_RATIO_OPTIONS, MODEL_CHOICES, NANO_BANANA_3_BACKGROUNDS,
+    ASPECT_RATIO_OPTIONS, MODEL_CHOICES, NANO_BANANA_3_BACKGROUNDS, GEMINI_IMAGE_MODELS,
     NANO_BANANA_3_IMAGE_SIZES, NANO_BANANA_3_MODEL, NANO_BANANA_3_TASKS,
     NANO_BANANA_3_THINKING_LEVELS, load_openai_api_key_from_file,
 )
 from .costing import cost_from_usage, estimate_cost, get_ledger, record_sync_estimate
 from .diagnostics import event, operation_trace
 from .version import VERSION
+from .service_settings import ServiceSettings
+from .custom_images import validate_custom
 from .studio_lock import StudioLock
 from .queue_recovery import decode_params, sanitized, validate_group
 from .export import ensure_export_session_dir, log_turn_to_md
@@ -132,6 +134,12 @@ class WebStudio:
 
     def _initialize(self) -> None:
         _load_local_keys()
+        self.services = ServiceSettings()
+        self.official_keys = {}
+        for field, filename in [('google_key', 'GOOGLE_CLOUD_API_KEY.txt'), ('openai_key', 'OPENAI_API_KEY.txt')]:
+            path = self.root / filename
+            if path.is_file() and not path.is_symlink():
+                self.official_keys[field] = path.read_text(encoding='utf-8-sig').strip()
         (self.root / "uploads").mkdir(exist_ok=True)
         (self.root / "exports").mkdir(exist_ok=True)
         (self.root / "outputs").mkdir(exist_ok=True)
@@ -753,9 +761,18 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
             if studio is None:
                 state.close()
 
-    async def require_active_studio():
+    async def require_active_studio(request: Request):
         if state._closing:
             raise HTTPException(503, '此工作台已关闭，请打开当前运行的服务。')
+        if request.method == 'POST' and request.headers.get('origin') not in (None, str(request.base_url).rstrip('/')):
+            raise HTTPException(403, '请从本机工作台操作。')
+
+    async def dispatch_body(request: Request):
+        body = await request.json()
+        for field, key in state.official_keys.items():
+            if key and not str(body.get(field) or '').strip():
+                body[field] = key
+        return body
 
     app = FastAPI(title="Banana Studio", version=VERSION, lifespan=lifespan,
                   dependencies=[Depends(require_active_studio)])
@@ -775,20 +792,79 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
         defaults["extra"] = {}
         return {
             "version": VERSION,
+            "services": state.services.public(),
+            "image_models": sorted(GEMINI_IMAGE_MODELS),
             "queue_recovery": [{"id": e["id"], "reason": e["reason"]} for e in state.queue_recovery],
             "defaults": defaults,
             "models": [{"label": label, "value": model, "openai": model.startswith("gpt-image-")} for label, model in MODEL_CHOICES],
             "aspects": ASPECT_RATIO_OPTIONS, "sizes": NANO_BANANA_3_IMAGE_SIZES,
             "tasks": list(NANO_BANANA_3_TASKS), "backgrounds": list(NANO_BANANA_3_BACKGROUNDS),
             "thinking": list(NANO_BANANA_3_THINKING_LEVELS),
-            "keys": {"google": bool(google_api_key()),
+            "keys": {"google": bool(state.official_keys.get('google_key') or google_api_key()),
                      "vertex": bool(os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()),
-                     "openai": bool(os.environ.get("OPENAI_API_KEY"))},
+                     "openai": bool(state.official_keys.get('openai_key') or os.environ.get("OPENAI_API_KEY"))},
             "ledger": get_ledger().summary(), "total_usd": get_ledger().total_usd(),
             "pending": len(state.runtime.store.pending()),
             "startup": state.runtime.startup_banner(),
             "sse": "/api/events",
         }
+
+    def service_for(provider, body, *, group=None, remote=False):
+        profile = state.services.profile(provider)
+        revision = profile['revision'] if profile else 'official'
+        if profile and remote:
+            raise HTTPException(422, '自定义服务仅支持自动即时生成和普通队列，不支持 Background 或 Batch。')
+        if body.get('service_revision', 'official') != revision:
+            raise HTTPException(409, '服务地址或密钥已更改，请刷新页面并核对服务后再提交。')
+        if group is not None and group.get('service_revision', 'official') != revision:
+            raise HTTPException(409, '此草稿绑定其他服务配置，请核对后重新保存任务组。')
+        return profile
+
+    @app.post('/api/services/{provider}/{action}')
+    async def service_config(provider: str, action: str, request: Request):
+        if provider not in ('Google', 'OpenAI') or action not in ('check', 'save', 'reset', 'official-check', 'official-save'):
+            raise HTTPException(404, '未知服务或操作。')
+        if request.headers.get('content-type', '').partition(';')[0].strip().lower() != 'application/json':
+            raise HTTPException(415, '请使用 JSON 提交服务配置。')
+        try:
+            body = await request.json()
+        except ValueError:
+            raise HTTPException(422, '配置格式无效。') from None
+        if not isinstance(body, dict):
+            raise HTTPException(422, '配置格式无效。')
+        try:
+            if action == 'reset':
+                return await asyncio.to_thread(state.services.reset, provider)
+            if body.get('acknowledge') is not True:
+                raise ValueError('请确认服务地址和数据发送范围。')
+            if action == 'official-check':
+                return await asyncio.to_thread(state.services.check, provider, body, official=True)
+            if action == 'official-save':
+                result = await asyncio.to_thread(state.services.save, provider, body, official=True)
+                state.official_keys['google_key' if provider == 'Google' else 'openai_key'] = body['api_key'].strip()
+                return result
+            if action == 'save':
+                return await asyncio.to_thread(state.services.save, provider, body)
+            result = await asyncio.to_thread(state.services.check, provider, body)
+            # Only validate locally. No prompt, references or generation payload go to the probe.
+            values = body.get('params') if isinstance(body.get('params'), dict) else None
+            sample = dict(values or {'image_size': '1K', 'aspect_ratio': '1:1'})
+            sample.update(model_name=body['local_model'], extra={}, openai_mask_path='', openai_mask_target='')
+            try:
+                params = _public_params(sample, 'preview')
+                candidate = dict(body, provider=provider, api_key='preview', model=body['model'].strip(),
+                                 base_url=body['base_url'].strip())
+                await asyncio.to_thread(validate_custom, candidate, params, [])
+                result['params_match'] = True
+                result['message'] += ' 当前主页面参数通过本地检查。' if values else ' 参考参数 1K、1:1 通过本地检查。'
+            except (ValueError, HTTPException, TypeError) as exc:
+                return {'ok': False, 'params_match': False, 'message': '参数不匹配，请调整后重新检测。' +
+                        (str(exc) if isinstance(exc, ValueError) else '请检查尺寸、比例和任务选项。')}
+            return result
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        except Exception:
+            raise HTTPException(502, '服务检测或保存失败，请检查配置。') from None
 
     @app.get("/api/queue/recovery.json")
     async def download_recovery():
@@ -1031,7 +1107,10 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
         provider = str(body.get("provider") or ("OpenAI" if str(body.get("model", "")).startswith("gpt-image-") else "Google"))
         item = estimate_cost(provider, str(body.get("model", "")), str(body.get("mode", "standard")),
                              str(body.get("size", "1K")), quality=str(body.get("quality") or "auto"))
-        return item.to_dict()
+        result = item.to_dict()
+        if provider in ('OpenAI', 'Google') and state.services.public()[provider]['custom']:
+            result.update(amount_usd=None, display='待核算', basis='自定义服务按第三方账单结算。')
+        return result
 
     @app.get("/api/last_params")
     async def last_params():
@@ -1054,7 +1133,7 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
 
     @app.post("/api/generate")
     async def generate(request: Request):
-        body = await request.json()
+        body = await dispatch_body(request)
         try:
             include_history = parse_explicit_bool(body.get('include_history'), 'include_history')
         except ValueError as exc:
@@ -1087,8 +1166,11 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
                 raise HTTPException(422, "蒙版只适用于 OpenAI GPT Image 即时编辑")
             _normalize_mask_fields(params, refs)
         explicit_background = request_mode == "background"
+        profile = service_for(provider, body, remote=explicit_background)
+        if profile and include_history:
+            raise HTTPException(422, '请关闭携带历史消息，避免把之前的会话发送给第三方。')
         vertex_only = bool(os.environ.get("GOOGLE_CLOUD_PROJECT", "").strip()) and not google_api_key(google_key)
-        auto_background = (request_mode == "auto" and params.model_name == NANO_BANANA_3_MODEL
+        auto_background = (profile is None and request_mode == "auto" and params.model_name == NANO_BANANA_3_MODEL
                            and not include_history and not vertex_only and not background_limit(params, refs))
         if explicit_background and include_history:
             raise HTTPException(422, "Background 入口不携带历史消息；如需历史请切回即时。")
@@ -1107,7 +1189,10 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
         response_content: dict[str, Any] = {}
         kwargs = {"response_content": response_content} if params.model_name == NANO_BANANA_3_MODEL else {}
         try:
-            if provider == "OpenAI":
+            if profile:
+                text, images = await asyncio.to_thread(state.generation.generate, '', params, [], refs,
+                                                       service_profile=profile)
+            elif provider == "OpenAI":
                 # Genuine native async network call, same direct Images price.
                 text, images = await call_openai_direct_async(openai_key, params, raw_history, refs)
             else:
@@ -1142,10 +1227,11 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
 
     @app.post("/api/tasks/background")
     async def background(request: Request):
-        body = await request.json()
+        body = await dispatch_body(request)
         if "operation_id" in body and not isinstance(body["operation_id"], str):
             raise HTTPException(422, "operation_id 必须为字符串")
         params = _public_params(body.get("params") or body, str(body.get("prompt", "")))
+        service_for('OpenAI' if params.model_name.startswith('gpt-image-') else 'Google', body, remote=True)
         refs = _normalize_refs(body.get("images", []))
         params.extra["user_images"] = refs
         from .ui import validate_attachments
@@ -1190,7 +1276,7 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
 
     @app.post("/api/tasks/{job_id}/resume-stopped")
     async def resume_stopped_task(job_id: str, request: Request):
-        body = await request.json()
+        body = await dispatch_body(request)
         try:
             message = state.runtime.resume_stopped(job_id, str(body.get("google_key", "")),
                                                    str(body.get("openai_key", "")))
@@ -1205,13 +1291,13 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
 
     @app.post("/api/tasks/resume")
     async def resume(request: Request):
-        body = await request.json()
+        body = await dispatch_body(request)
         message = state.runtime.resume_pending(str(body.get("google_key", "")), str(body.get("openai_key", "")))
         return {"message": message, "startup": state.runtime.startup_banner()}
 
     @app.post("/api/tasks/query")
     async def query(request: Request):
-        body = await request.json()
+        body = await dispatch_body(request)
         try:
             refetch_missing = parse_explicit_bool(body.get("refetch_missing"), "refetch_missing", default=False)
         except ValueError as exc:
@@ -1235,6 +1321,7 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
         state.save_queue()
         groups = []
         for index, group in enumerate(state.queue.snapshot(), 1):
+            custom_service = group.get('service_revision', 'official') != 'official'
             batch_costs = []
             standard_costs = []
             item_details = []
@@ -1277,6 +1364,12 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
                     "error": item.get("error", ""),
                     "images": [{"path": img, "url": _asset_url(img)} for img in (item.get("images") or []) if Path(img).is_file()],
                 })
+            if custom_service:
+                batch_costs.clear()
+                standard_costs.clear()
+                for detail in item_details:
+                    detail.update(billing_mode='custom', estimate_usd=None, standard_estimate_usd=None,
+                                  estimate_display='待核算', standard_estimate_display='待核算', estimate_basis='以第三方账单为准')
             total_batch = round(sum(batch_costs), 8) if batch_costs and all(v is not None for v in batch_costs) else None
             total_standard = round(sum(standard_costs), 8) if standard_costs and all(v is not None for v in standard_costs) else None
             raw_images: list[str] = []
@@ -1311,6 +1404,8 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
                     md_download = f"/api/queue/{quote(str(group['id']), safe='')}/chat.md"
             groups.append({
                 "display": index, "id": group["id"], "status": group["status"],
+                "service_label": group.get('service_label', '官方'),
+                "service_revision": group.get('service_revision', 'official'),
                 "status_label": STATUS_LABELS.get(group["status"], group["status"]),
                 "prompt": group["prompt"], "done": group["done_count"], "total": group["total_count"],
                 "result_count": group["result_count"], "error": group.get("error_msg", ""),
@@ -1383,6 +1478,7 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
             if not base_prompt.strip():
                 raise HTTPException(400, "重复抽卡需要一个 Prompt；多行文本仍视为同一个 Prompt。")
         params = _public_params(body.get("params", {}), base_prompt)
+        profile = service_for('OpenAI' if params.model_name.startswith('gpt-image-') else 'Google', body)
         refs = _normalize_refs(body.get("images", []))
         from .ui import validate_attachments
         try:
@@ -1399,8 +1495,9 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
                     "aspect_ratio", "image_size", "enable_search", "temperature", "top_p", "top_k",
                     "max_output_tokens", "nano_banana_task", "nano_banana_background",
                     "nano_banana_thinking", "nano_banana_search_images")},
-                api_key=str(body.get("google_key", "")), openai_api_key=str(body.get("openai_key", "")),
-                prompts=prompt_lines,
+                api_key='' if profile else str(body.get("google_key", "")),
+                openai_api_key='' if profile else str(body.get("openai_key", "")),
+                prompts=prompt_lines, service_profile=profile,
             )
             data = queue_payload()
             return data
@@ -1409,7 +1506,7 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
 
     @app.post("/api/queue/{group_id}/action")
     async def queue_action(group_id: str, request: Request):
-        body = await request.json()
+        body = await dispatch_body(request)
         action = str(body.get("action", ""))
         if action == "resume":
             try:
@@ -1418,7 +1515,8 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
                     raise ValueError("任务组不存在；请重新选择")
                 model = group["base_params"].model_name
                 provider = "OpenAI" if model.startswith("gpt-image-") else "Google"
-                current_key, explicit_in_body = _resolve_queue_credential(provider, body, group)
+                profile = service_for(provider, body, group=group)
+                current_key, explicit_in_body = (None, False) if profile else _resolve_queue_credential(provider, body, group)
                 raw_conc = body.get("concurrency")
                 concurrency = int(raw_conc) if raw_conc not in (None, "") else None
                 state.queue.start_group(
@@ -1428,6 +1526,7 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
                     explicit_google=(provider == "Google" and explicit_in_body),
                     explicit_openai=(provider == "OpenAI" and explicit_in_body),
                     resolved_key=current_key,
+                    service_profile=profile,
                     concurrency=concurrency,
                 )
             except ValueError as exc:
@@ -1446,7 +1545,11 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
 
     @app.post("/api/queue/{group_id}/batch")
     async def queue_batch(group_id: str, request: Request):
-        body = await request.json()
+        body = await dispatch_body(request)
+        draft = state.queue.get_group(group_id)
+        if draft:
+            provider = 'OpenAI' if draft['base_params'].model_name.startswith('gpt-image-') else 'Google'
+            service_for(provider, body, group=draft, remote=True)
         group = state.queue.claim_for_batch(group_id)
         if group is None:
             raise HTTPException(409, "只能把等待中且已保存的任务组提交为 Batch；运行中或已提交的组不会重复发送。")

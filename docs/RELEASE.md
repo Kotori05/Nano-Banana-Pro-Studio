@@ -1,8 +1,14 @@
-# Banana Studio 2026.12.29-rc10
+# Banana Studio 3.0.0
 
-Windows x64 · Python 3.10 · 候选版 / Release candidate
+Windows x64 · Python 3.10 · [图文指南](操作指南.md)
 
-请从 [Windows 启动指南](../README.md) 开始。在 PowerShell 中使用 `Get-FileHash .\Banana-Studio-2026.12.29-rc10.zip -Algorithm SHA256`，与同名 `.zip.sha256` 文件核对。启动后，页面和 `/api/health` 应显示 `2026.12.29-rc10`。
+请从 [Windows 启动指南](../README.md) 开始。在 PowerShell 中使用 `Get-FileHash .\Banana-Studio-3.0.0.zip -Algorithm SHA256`，与同名 `.zip.sha256` 文件核对。启动后，页面和 `/api/health` 应显示 `3.0.0`。
+
+## 3.0 服务设置
+
+- 左下角分别管理 Google 与 OpenAI。官方模式显示默认地址，允许检测后明文保存官方 Key 到项目根目录 TXT。不要分享含凭据的目录。
+- 通用兼容和 Grsai 模式均需手填地址，支持保存 API 名称和专用密钥。发送按钮附近显示当前 API。恢复默认清除当前第三方配置并保留官方 TXT。
+- 自定义服务限 Web 即时生成和普通队列，费用按第三方账单核算。只读检测不发起付费生图。无法确认的权限会明确提示。
 
 ## 升级与回滚
 
@@ -37,4 +43,4 @@ Windows x64 · Python 3.10 · 候选版 / Release candidate
 
 ## 验证范围
 
-此候选版面向 Windows。供应商请求使用本地模拟验证，不承诺线上模型可用性、实际扣费或跨平台兼容性。
+本版面向 Windows。供应商请求使用本地模拟验证，线上模型可用性和实际扣费请以账号为准。其他平台尚未验收。
