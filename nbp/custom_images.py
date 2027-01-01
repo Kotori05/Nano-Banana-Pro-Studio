@@ -152,7 +152,9 @@ def _gemini(params, refs, history):
             body['tools'] = extra['tools']
     else:
         size = '1024px' if params.model_name == NANO_BANANA_2_LITE_MODEL else params.image_size
-        config['imageConfig'] = {'aspectRatio': _ratio(params), 'imageSize': size}
+        config['imageConfig'] = {} if params.model_name == 'gemini-2.5-flash-image' else {'imageSize': size}
+        if _ratio(params) != 'auto':
+            config['imageConfig']['aspectRatio'] = _ratio(params)
         if params.enable_search:
             body['tools'] = [{'googleSearch': {}}]
     return body

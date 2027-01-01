@@ -217,7 +217,8 @@ def build_generate_config(params: GenerationParams, want_image: bool, want_think
         try:
             image_config = types.ImageConfig(
                 aspect_ratio=ui_aspect_to_vertex(params.aspect_ratio),
-                image_size="1024px" if params.model_name == NANO_BANANA_2_LITE_MODEL else params.image_size,
+                image_size=(None if params.model_name == 'gemini-2.5-flash-image' else
+                            '1024px' if params.model_name == NANO_BANANA_2_LITE_MODEL else params.image_size),
             )
         except Exception as exc:
             print(f"[WARN] ImageConfig rejected image_size; using aspect ratio only: {exc}")

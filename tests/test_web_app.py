@@ -74,7 +74,8 @@ class WebAppTests(unittest.TestCase):
         js = (Path(__file__).resolve().parents[1] / "web" / "js" / "useStudio.js").read_text(encoding="utf-8")
         self.assertIn("include_history: state.includeHistory", js)
         self.assertIn("queue_mode: \"repeat\", count: 1", js)
-        self.assertIn('model === "gemini-nano-banana-3" ? ["自动（根据参考图）", ...list] : list;', js)
+        self.assertIn('自动（根据参考图）', js)
+        self.assertIn('aspectLabel(state.params, a)', html)
 
     def test_upload_png_read_and_sessions(self):
         path = Path(self.temp.name) / "in.png"
@@ -386,7 +387,7 @@ class WebAppTests(unittest.TestCase):
         }).json()["groups"][-1]
         self.assertAlmostEqual(g_saved["standard_estimate_usd"], 0.113 * 2)
         self.assertAlmostEqual(g_saved["estimate_usd"], 0.0567 * 2)
-        self.assertEqual(g_saved["item_details"][0]["pixels"], "4K (16:9)")
+        self.assertEqual(g_saved["item_details"][0]["pixels"], "4K (16:9) · 参考 5440x3060")
         est = self.client.post("/api/estimate", json={"model": "gpt-image-2.6-flare", "size": "4K",
                                                        "mode": "batch", "quality": "high"}).json()
         self.assertIsNone(est["amount_usd"])

@@ -314,17 +314,19 @@ def _google_batch_generation_config(params: GenerationParams) -> dict[str, Any]:
             "responseFormat": {"image": {"mimeType": "IMAGE_PNG"}},
             "thinkingConfig": {"thinkingLevel": params.nano_banana_thinking},
         }
-        if params.aspect_ratio != "自动（根据参考图）":
+        if aspect_key(params.aspect_ratio) != 'auto':
             config["imageConfig"]["aspectRatio"] = aspect_key(params.aspect_ratio)
         return config
     image_size = "1024px" if params.model_name == NANO_BANANA_2_LITE_MODEL else params.image_size
     config = {
         "responseModalities": ["TEXT", "IMAGE"],
-        "imageConfig": {"aspectRatio": aspect_key(params.aspect_ratio), "imageSize": image_size},
+        "imageConfig": {} if params.model_name == 'gemini-2.5-flash-image' else {"imageSize": image_size},
         "responseFormat": {"image": {"mimeType": "IMAGE_PNG"}},
         "temperature": params.temperature, "topP": params.top_p, "topK": params.top_k,
         "maxOutputTokens": params.max_output_tokens,
     }
+    if aspect_key(params.aspect_ratio) != 'auto':
+        config['imageConfig']['aspectRatio'] = aspect_key(params.aspect_ratio)
     if params.enable_search:
         config["tools"] = [{"googleSearch": {}}]
     return config

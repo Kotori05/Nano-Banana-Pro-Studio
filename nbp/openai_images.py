@@ -135,6 +135,8 @@ def is_openai_image_model(model_name: str) -> bool:
 
 def openai_image_size(aspect_ratio: str, image_size: str) -> str:
     """Map the existing K controls to OpenAI's edge, pixel and alignment limits."""
+    if aspect_key(aspect_ratio) == 'auto':
+        return 'auto'
     width_ratio, height_ratio = map(int, aspect_key(aspect_ratio).split(":"))
     if min(width_ratio, height_ratio) <= 0 or not 1 / 3 <= width_ratio / height_ratio <= 3:
         raise ValueError("GPT Image 的宽高比必须在 1:3 到 3:1 之间；请选择 16:9、1:1、2:3 等比例。")

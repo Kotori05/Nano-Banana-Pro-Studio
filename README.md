@@ -2,7 +2,7 @@
 
 **第一次使用新版界面？** 打开[新界面图文操作指南](docs/操作指南.md)，可先练习保存一组草稿，无需 API Key。指南也介绍了参考图、蒙版、批量任务和断线找回。
 
-**3.0.0** · Windows x64 · [中文指南](README.zh-CN.md) · [English guide](README.en-US.md) · [发行说明](docs/RELEASE.md)
+**3.0.1** · Windows x64 · [中文指南](README.zh-CN.md) · [English guide](README.en-US.md) · [发行说明](docs/RELEASE.md)
 
 ## 配置服务
 

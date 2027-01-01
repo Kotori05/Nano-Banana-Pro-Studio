@@ -1,8 +1,12 @@
-# Banana Studio 3.0.0
+# Banana Studio 3.0.1
 
 Windows x64 · Python 3.10 · [图文指南](操作指南.md)
 
-请从 [Windows 启动指南](../README.md) 开始。在 PowerShell 中使用 `Get-FileHash .\Banana-Studio-3.0.0.zip -Algorithm SHA256`，与同名 `.zip.sha256` 文件核对。启动后，页面和 `/api/health` 应显示 `3.0.0`。
+请从 [Windows 启动指南](../README.md) 开始。在 PowerShell 中使用 `Get-FileHash .\Banana-Studio-3.0.1.zip -Algorithm SHA256`，与同名 `.zip.sha256` 文件核对。启动后，页面和 `/api/health` 应显示 `3.0.1`。
+
+## 3.0.1 显示与生成进度
+
+主页面、队列与后台按模型和所选档位显示像素。支持 Google 自动比例、GPT Image 自动尺寸和 21:9 像素映射。主页面增加即时请求和 Background 任务进度、计时及重连提示。升级后请重启服务并强制刷新页面。
 
 ## 3.0 服务设置
 

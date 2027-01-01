@@ -72,16 +72,23 @@
           <div class="message-list" ref="messages">
             <div v-if="!state.session.messages.length" class="empty-chat">
               <div class="empty-mark">✦</div><h2>从一个想法开始</h2>
-              <p>当前默认：gemini-nano-banana-3 · 16:9 · 8K · GENERATE · AUTO · MINIMAL。</p>
+              <p>{{ state.params.model_name }} · {{ autoPixels(state.params) ? 'auto' : state.params.image_size }} · {{ aspectLabel(state.params, state.params.aspect_ratio) }}</p>
               <p>默认独立生成，不带历史。需要连续性时在上方勾选“携带历史消息”。</p>
             </div>
             <article v-for="(msg,index) in state.session.messages" :key="index" class="message" :class="msg.role">
               <div class="avatar">{{ msg.role==='user' ? '你' : 'AI' }}</div>
               <div class="message-body">
-                <div class="message-role">{{ msg.role==='user' ? '你' : 'Banana Studio' }} <small v-if="msg.paused">· 本地已暂停查询</small><small v-else-if="msg.pending">· {{ statusLabel(msg.status || 'running') }}</small></div>
-                <div class="message-text">{{ msg.text }}</div>
-                <div v-if="msg.paused" class="paused-box"><span>已停止本地轮询（非远端取消）</span><button v-if="msg.job" class="btn small" @click="resumeStoppedById(msg.job)">明确恢复查询</button></div>
-                <div v-else-if="msg.pending" class="typing"><i></i><i></i><i></i> 服务端后台执行中，15 秒后查询</div>
+                <div class="message-role">{{ msg.role==='user' ? '你' : 'Banana Studio' }}</div>
+                <div v-if="!msg.pending || !msg.job" class="message-text">{{ msg.text }}</div>
+                <template v-if="msg.role==='assistant' && msg.job">
+                  <div v-for="progress in [jobProgress(msg)]" :key="msg.job" class="send-progress" :class="{failed:progress.failed,paused:progress.paused}">
+                    <strong role="status">Background · {{ progress.label }}</strong> <code :title="msg.job">{{ msg.job.slice(0,8) }}</code>
+                    <progress v-if="progress.active" :aria-label="progress.label"></progress>
+                    <div>{{ progress.details }}</div>
+                    <div v-if="progress.error" class="progress-error">{{ progress.error }}</div>
+                    <button v-if="progress.paused" class="btn small" @click="resumeStoppedById(msg.job)">明确恢复查询</button>
+                  </div>
+                </template>
                 <div v-if="msg.images && msg.images.length" class="image-grid">
                   <a v-for="path in msg.images" :key="path" :href="assetUrl(path)" target="_blank"><img :src="assetUrl(path)" alt="生成结果"></a>
                 </div>
@@ -89,14 +96,20 @@
             </article>
           </div>
           <div class="composer">
+            <template v-if="requestProgress()">
+              <div v-for="progress in [requestProgress()]" :key="state.session.id" class="send-progress" :class="{failed:progress.failed}">
+                <strong role="status">{{ progress.label }}</strong> · {{ progress.duration }}
+                <progress v-if="progress.active" :aria-label="progress.label"></progress>
+              </div>
+            </template>
             <div class="composer-title mode-row"><span>工作区参数 <small>仅显示当前模型适用的设置</small></span>
               <label>发送方式<select v-model="state.request_mode" :disabled="svc.custom(provider())"><option value="auto">{{ svc.custom(provider()) ? '自动（仅即时）' : '自动（按任务和附件选择即时或后台）' }}</option><option value="background">服务端 Background</option><option value="batch">Batch（先保存任务组）</option></select></label>
             </div>
             <div v-if="svc.custom(provider())" class="service-note">{{ svc.label(provider()) }} · 第三方计费，不发送官方 Key 和历史。{{ svc.mismatch(state.params.model_name) }} <b v-if="svc.profile(provider()).protocol==='grsai'">{{ provider()==='Google' ? '仅支持 1K / 2K / 4K' : '建议 1K' }}</b> <button class="btn small" @click="applyServiceModel(provider())">切换到绑定模型和 1K</button></div>
             <div class="param-grid">
               <label>模型<select v-model="state.params.model_name"><option v-for="m in state.boot.models" :key="m.value" :value="m.value">{{ m.label }}</option></select></label>
-              <label>尺寸<select v-model="state.params.image_size"><option v-if="!state.params.image_size" value="" disabled>请重新选择尺寸</option><option v-for="s in sizeChoices()" :key="s" :value="s">{{ s }}</option></select></label>
-              <label class="wide">宽高比<select v-model="state.params.aspect_ratio"><option v-for="a in aspectChoices()" :key="a" :value="a">{{ a }}</option></select></label>
+              <label>尺寸<select v-if="autoPixels(state.params)" disabled><option>auto · 自动尺寸</option></select><select v-else v-model="state.params.image_size"><option v-if="!state.params.image_size" value="" disabled>请重新选择尺寸</option><option v-for="s in sizeChoices()" :key="s" :value="s">{{ s }}</option></select></label>
+              <label class="wide">宽高比<select v-model="state.params.aspect_ratio" :disabled="!!fixedAspect(state.params)"><option v-for="a in aspectChoices()" :key="a" :value="a">{{ aspectLabel(state.params, a) }}</option></select></label>
               <template v-if="hasNano()">
                 <label>NB3 任务<select v-model="state.params.nano_banana_task"><option v-for="t in state.boot.tasks" :key="t" :value="t">{{ t }}</option></select></label>
                 <div v-if="!svc.custom(provider()) && state.boot.keys?.vertex && state.params.nano_banana_task==='GENERATE' && state.request_mode==='auto'" class="wide custom-size">
@@ -266,8 +279,8 @@
             <div class="param-grid">
               <label>模型<select v-model="state.queueForm.model"><option v-for="m in state.boot.models" :key="m.value" :value="m.value">{{ m.label }}</option></select></label>
               <label v-if="state.queueForm.queue_mode==='repeat'">重复抽卡次数（默认 1）<input type="number" min="1" max="32" v-model.number="state.queueForm.count"></label>
-              <label>宽高比<select v-model="state.queueForm.aspect_ratio"><option v-for="a in queueAspectChoices()" :key="a" :value="a">{{ a }}</option></select></label>
-              <label>尺寸<select v-model="state.queueForm.image_size"><option v-if="!state.queueForm.image_size" value="" disabled>请重新选择尺寸</option><option v-for="s in queueSizeChoices()" :key="s" :value="s">{{ s }}</option></select></label>
+              <label class="wide">宽高比<select v-model="state.queueForm.aspect_ratio" :disabled="!!fixedAspect(state.queueForm)"><option v-for="a in queueAspectChoices()" :key="a" :value="a">{{ aspectLabel(state.queueForm, a) }}</option></select></label>
+              <label>尺寸<select v-if="autoPixels(state.queueForm)" disabled><option>auto · 自动尺寸</option></select><select v-else v-model="state.queueForm.image_size"><option v-if="!state.queueForm.image_size" value="" disabled>请重新选择尺寸</option><option v-for="s in queueSizeChoices()" :key="s" :value="s">{{ s }}</option></select></label>
               <label v-if="state.queueForm.queue_mode==='repeat'">重复抽卡差异化<select v-model="state.queueForm.strategy"><option>随机种子扰动</option><option>风格轮换</option><option>仅参数变化</option></select></label>
               <label v-if="state.queueForm.model==='gemini-nano-banana-3'">NB3 任务<select v-model="state.queueForm.nano_banana_task"><option v-for="t in state.boot.tasks" :key="t">{{ t }}</option></select></label>
               <label v-if="state.queueForm.model==='gemini-nano-banana-3'">背景<select v-model="state.queueForm.nano_banana_background"><option v-for="t in state.boot.backgrounds" :key="t">{{ t }}</option></select></label>
@@ -350,8 +363,8 @@
             </div>
             <div class="param-grid">
               <label>模型<select v-model="state.taskForm.model"><option v-for="m in state.boot.models" :key="m.value" :value="m.value">{{ m.label }}</option></select></label>
-              <label>尺寸<select v-model="state.taskForm.image_size"><option v-if="!state.taskForm.image_size" value="" disabled>请重新选择尺寸</option><option v-for="s in taskSizeChoices()" :key="s" :value="s">{{ s }}</option></select></label>
-              <label>宽高比<select v-model="state.taskForm.aspect_ratio"><option v-for="a in taskAspectChoices()" :key="a" :value="a">{{ a }}</option></select></label>
+              <label>尺寸<select v-if="autoPixels(state.taskForm)" disabled><option>auto · 自动尺寸</option></select><select v-else v-model="state.taskForm.image_size"><option v-if="!state.taskForm.image_size" value="" disabled>请重新选择尺寸</option><option v-for="s in taskSizeChoices()" :key="s" :value="s">{{ s }}</option></select></label>
+              <label class="wide">宽高比<select v-model="state.taskForm.aspect_ratio" :disabled="!!fixedAspect(state.taskForm)"><option v-for="a in taskAspectChoices()" :key="a" :value="a">{{ aspectLabel(state.taskForm, a) }}</option></select></label>
               <label v-if="state.taskForm.model==='gemini-nano-banana-3'">NB3 任务<select v-model="state.taskForm.nano_banana_task"><option v-for="t in state.boot.tasks" :key="t">{{ t }}</option></select></label>
               <label v-if="state.taskForm.model==='gemini-nano-banana-3'">背景<select v-model="state.taskForm.nano_banana_background"><option v-for="t in state.boot.backgrounds" :key="t">{{ t }}</option></select></label>
               <label v-if="state.taskForm.model==='gemini-nano-banana-3'">思考<select v-model="state.taskForm.nano_banana_thinking"><option v-for="t in state.boot.thinking" :key="t">{{ t }}</option></select></label>

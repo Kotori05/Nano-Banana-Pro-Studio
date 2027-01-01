@@ -1,6 +1,6 @@
 # Nano Banana Pro Studio 中文指南
 
-**3.0.0** · [首页](README.md) · [English](README.en-US.md) · [发行说明](docs/RELEASE.md)
+**3.0.1** · [首页](README.md) · [English](README.en-US.md) · [发行说明](docs/RELEASE.md)
 
 默认工作台使用 FastAPI 和 Vue 3，浏览器直接加载本机资源。生成和编辑图片需要访问相应供应商，可能产生费用。可先在本机试用队列草稿、PNG 参数读取、GIF 工具和 PNG 无损优化。
 

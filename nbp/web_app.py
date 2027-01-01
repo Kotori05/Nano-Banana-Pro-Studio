@@ -40,6 +40,9 @@ from .config import (
 from .costing import cost_from_usage, estimate_cost, get_ledger, record_sync_estimate
 from .diagnostics import event, operation_trace
 from .version import VERSION
+from .google_dimensions import google_pixels
+from .openai_images import OPENAI_ASPECT_RATIOS
+from .config import OPENAI_IMAGE_MODELS
 from .service_settings import ServiceSettings
 from .custom_images import validate_custom
 from .studio_lock import StudioLock
@@ -377,6 +380,7 @@ class WebStudio:
             meta["messages"].append({
                 "role": "assistant", "text": "后台生成中…", "images": [], "job": job["id"],
                 "pending": True, "paused": False, "status": job.get("status", "submitted"),
+                "created_at": job.get('created_at'), "updated_at": job.get('updated_at'),
             })
             self._save_meta(session_id)
 
@@ -406,6 +410,9 @@ class WebStudio:
                 if not job:
                     continue
                 is_local_pause = job["status"] == "cancelled" and bool(job.get("stop_requested"))
+                for msg in meta['messages']:
+                    if msg.get('job') == job_id:
+                        msg.update(created_at=job.get('created_at'), updated_at=job.get('updated_at'))
                 if is_local_pause:
                     pause_text = "已停止本地查询（远端可能仍在运行并计费；点击「明确恢复查询」后将继续把结果回写到当前会话）"
                     for msg in meta["messages"]:
@@ -425,7 +432,9 @@ class WebStudio:
                 if job["status"] not in {"completed", "partial", "failed", "cancelled", "expired", "incomplete", "unknown"}:
                     continue
                 paths = [p for p in (job.get("result_json") or []) if Path(p).is_file()]
-                if paths:
+                if paths and job['status'] == 'partial':
+                    final_text = '后台任务部分完成，请在后台核对缺失项。'
+                elif paths:
                     final_text = "后台任务已完成"
                 elif job["status"] == "cancelled":
                     final_text = "远端任务已取消"
@@ -794,6 +803,15 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
             "version": VERSION,
             "services": state.services.public(),
             "image_models": sorted(GEMINI_IMAGE_MODELS),
+            "dimensions": {
+                model: {tier: {
+                    ratio: (openai_image_size(ratio, tier) if model in OPENAI_IMAGE_MODELS
+                            else google_pixels(model, tier, ratio))
+                    for ratio in (OPENAI_ASPECT_RATIOS if model in OPENAI_IMAGE_MODELS
+                                  else [aspect_key(a) for a in ASPECT_RATIO_OPTIONS])
+                } for tier in allowed_sizes_for_model(model)}
+                for model in [*GEMINI_IMAGE_MODELS, *OPENAI_IMAGE_MODELS]
+            },
             "queue_recovery": [{"id": e["id"], "reason": e["reason"]} for e in state.queue_recovery],
             "defaults": defaults,
             "models": [{"label": label, "value": model, "openai": model.startswith("gpt-image-")} for label, model in MODEL_CHOICES],
@@ -1330,22 +1348,30 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
                 provider_name = "OpenAI" if p.model_name.startswith("gpt-image-") else "Google"
                 is_nb3 = p.model_name == NANO_BANANA_3_MODEL
                 quality = str(p.extra.get("openai_quality") or "auto") if provider_name == "OpenAI" else "auto"
-                ratio_short = "自动" if str(p.aspect_ratio).startswith("自动") else aspect_key(p.aspect_ratio)
+                ratio_short = '自动' if aspect_key(p.aspect_ratio) == 'auto' else aspect_key(p.aspect_ratio)
                 if provider_name == "OpenAI":
                     try:
                         pixels = openai_image_size(p.aspect_ratio, p.image_size)
+                        if group.get('ratio_only'):
+                            pixels = f'{ratio_short} · 服务商决定像素'
                     except ValueError:
                         pixels = "不兼容"
                 else:
                     custom = re.fullmatch(r"([1-9]\d{0,4})\s*[xX×]\s*([1-9]\d{0,4})", str(p.image_size or ""))
-                    pixels = f"{custom.group(1)}×{custom.group(2)}" if custom else f"{p.image_size} ({ratio_short})"
+                    if custom:
+                        pixels = f'{custom.group(1)}×{custom.group(2)}'
+                    elif is_nb3 and p.nano_banana_task in ('UPSCALE', 'MASK_EDIT'):
+                        pixels = '跟随原图比例'
+                    else:
+                        dims = None if group.get('grsai') else google_pixels(p.model_name, p.image_size, ratio_short)
+                        pixels = f'{p.image_size} ({ratio_short})' + (f' · 参考 {dims}' if dims else '')
                 est_batch = estimate_cost(provider_name, p.model_name, "batch", p.image_size, quality=quality)
                 est_std = estimate_cost(provider_name, p.model_name, "standard", p.image_size, quality=quality)
                 batch_costs.append(est_batch.amount_usd)
                 standard_costs.append(est_std.amount_usd)
                 item_details.append({
                     "index": len(item_details) + 1, "status": item.get("status"), "prompt": p.prompt,
-                    "model": p.model_name, "provider": provider_name, "image_size": p.image_size,
+                    "model": p.model_name, "provider": provider_name, "image_size": 'auto' if provider_name == 'OpenAI' and ratio_short == '自动' else p.image_size,
                     "aspect_ratio": ratio_short, "thinking": p.nano_banana_thinking if is_nb3 else None,
                     "task": p.nano_banana_task if is_nb3 else None,
                     "nb3_background": p.nano_banana_background if is_nb3 else None,
@@ -1386,7 +1412,7 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
             bp = group["base_params"]
             bp_provider = "OpenAI" if bp.model_name.startswith("gpt-image-") else "Google"
             bp_is_nb3 = bp.model_name == NANO_BANANA_3_MODEL
-            bp_ratio = "自动" if str(bp.aspect_ratio).startswith("自动") else aspect_key(bp.aspect_ratio)
+            bp_ratio = '自动' if aspect_key(bp.aspect_ratio) == 'auto' else aspect_key(bp.aspect_ratio)
             attachments_meta = []
             for ref in (group.get("ref_images") or []):
                 rp = Path(ref)
@@ -1425,7 +1451,7 @@ def create_web_app(studio: WebStudio | None = None) -> FastAPI:
                 "batch_live_error": group.get("batch_live_error", ""),
                 "model": bp.model_name,
                 "provider": bp_provider,
-                "image_size": bp.image_size,
+                "image_size": 'auto' if bp_provider == 'OpenAI' and bp_ratio == '自动' else bp.image_size,
                 "aspect_ratio": bp_ratio,
                 "strategy": group.get("strategy", ""),
                 "enable_search": bool(bp.enable_search),

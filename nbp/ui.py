@@ -596,9 +596,9 @@ def model_aspect_for_ui(model_name: str, aspect_ratio: str, image_size: str = ""
     if is_openai_image_model(model_name):
         supported = [option for option in supported if aspect_key(option) in OPENAI_ASPECT_RATIOS]
         # Existing Gemini pixel labels do not describe the OpenAI output sizes.
-        choices = [(" ".join(option.split()[:-1]), option) for option in supported]
+        choices = [(option, option) for option in supported]
     elif model_name == NANO_BANANA_3_MODEL:
-        choices = [NANO_BANANA_3_ASPECT_AUTO, *((" ".join(option.split()[:-1]), option) for option in supported)]
+        choices = [NANO_BANANA_3_ASPECT_AUTO, *supported]
     if aspect_ratio in {NANO_BANANA_3_ASPECT_AUTO, "auto"}:
         value = NANO_BANANA_3_ASPECT_AUTO if model_name == NANO_BANANA_3_MODEL else supported[0]
     else:

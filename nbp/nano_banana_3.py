@@ -243,7 +243,7 @@ def build_interaction_body(params: GenerationParams, content: types.Content, *, 
             inputs.append({"type": "image", "mime_type": file.mime_type, "uri": file.file_uri})
     output_format = {"type": "image", "mime_type": "image/png", "image_size": params.image_size,
                      "background": params.nano_banana_background.lower()}
-    if params.aspect_ratio != NANO_BANANA_3_ASPECT_AUTO:
+    if aspect_key(params.aspect_ratio) != 'auto':
         output_format["aspect_ratio"] = aspect_key(params.aspect_ratio)
     body = {
         "model": params.model_name,
@@ -352,7 +352,7 @@ def build_nano_banana_config(
     image_config: dict[str, Any] = {}
     if task != "MASK_EDIT":
         image_config["imageSize"] = params.image_size
-    if not custom_size and task not in {"UPSCALE", "MASK_EDIT"} and params.aspect_ratio != NANO_BANANA_3_ASPECT_AUTO:
+    if not custom_size and task not in {"UPSCALE", "MASK_EDIT"} and aspect_key(params.aspect_ratio) != 'auto':
         image_config["aspectRatio"] = aspect_key(params.aspect_ratio)
     if task != "UPSCALE":
         image_config["background"] = params.nano_banana_background

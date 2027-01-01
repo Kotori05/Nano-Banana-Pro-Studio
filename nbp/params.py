@@ -13,6 +13,7 @@ from typing import Any, Iterator
 
 from .config import (
     ASPECT_RATIO_OPTIONS, DEFAULT_MODEL_OPTIONS, IMAGE_SIZE_OPTIONS, LAST_PARAMS_PATH,
+    LEGACY_ASPECT_LABELS, GEMINI_IMAGE_MODELS,
     NANO_BANANA_2_LITE_MODEL, NANO_BANANA_3_ASPECT_AUTO, NANO_BANANA_3_BACKGROUNDS,
     NANO_BANANA_3_IMAGE_SIZES, NANO_BANANA_3_MODEL, NANO_BANANA_3_TASKS,
     NANO_BANANA_3_THINKING_LEVELS, OPENAI_IMAGE_MODELS,
@@ -88,9 +89,10 @@ class GenerationParams:
         if self.model_name == NANO_BANANA_3_MODEL:
             self._normalize_nano_banana_3()
         else:
-            if self.aspect_ratio == NANO_BANANA_3_ASPECT_AUTO:
-                self.aspect_ratio = ASPECT_RATIO_OPTIONS[0]
-            self.aspect_ratio = normalize_aspect_ratio(self.aspect_ratio)
+            if str(self.aspect_ratio).strip().lower() in ('auto', '自动', NANO_BANANA_3_ASPECT_AUTO):
+                self.aspect_ratio = parse_explicit_aspect_ratio('auto', self.model_name)
+            else:
+                self.aspect_ratio = normalize_aspect_ratio(self.aspect_ratio)
             size_upper = str(self.image_size or "").strip().upper()
             if size_upper in IMAGE_SIZE_OPTIONS:
                 self.image_size = size_upper
@@ -106,6 +108,8 @@ class GenerationParams:
             self.enable_search = False
         if self.model_name != NANO_BANANA_3_MODEL:
             self.nano_banana_search_images = False
+        if self.model_name == 'gemini-2.5-flash-image':
+            self.image_size = '1K'
         if self.model_name == NANO_BANANA_2_LITE_MODEL:
             self.image_size = "1K"
             self.enable_search = False
@@ -156,6 +160,8 @@ class GenerationParams:
 
 
 def aspect_key(value: str | None) -> str:
+    if str(value).strip().lower() in ('auto', '自动', NANO_BANANA_3_ASPECT_AUTO):
+        return 'auto'
     if not value:
         return "1:1"
     match = re.search(r"\d+\s*:\s*\d+", str(value))
@@ -171,7 +177,7 @@ def allowed_sizes_for_model(model_name: str, nano_banana_task: str = "GENERATE")
         if task == "SVG_LAYERING":
             return [size for size in NANO_BANANA_3_IMAGE_SIZES if size in {"1K", "2K"}]
         return list(NANO_BANANA_3_IMAGE_SIZES)
-    if model_name == NANO_BANANA_2_LITE_MODEL:
+    if model_name in (NANO_BANANA_2_LITE_MODEL, 'gemini-2.5-flash-image'):
         return ["1K"]
     return ["1K", "2K", "4K"]
 
@@ -204,9 +210,13 @@ def parse_explicit_aspect_ratio(raw_aspect: Any, model_name: str) -> str:
     is_nb3 = model_name == NANO_BANANA_3_MODEL
     is_openai = model_name in OPENAI_IMAGE_MODELS or model_name.startswith("gpt-image-")
     if text == NANO_BANANA_3_ASPECT_AUTO or text.lower() == "auto" or text == "自动":
-        if not is_nb3:
-            raise ValueError(f"参数 aspect_ratio 无效：{raw_aspect!r} 仅适用于 {NANO_BANANA_3_MODEL}")
+        if is_openai:
+            return 'auto'
+        if model_name not in GEMINI_IMAGE_MODELS:
+            raise ValueError('自动比例仅适用于图像生成模型。')
         return NANO_BANANA_3_ASPECT_AUTO
+    if text in LEGACY_ASPECT_LABELS:
+        text = text.split()[0]
     option_by_key = {option.split()[0]: option for option in ASPECT_RATIO_OPTIONS}
     if text in ASPECT_RATIO_OPTIONS:
         key = text.split()[0]
@@ -233,8 +243,9 @@ def normalize_aspect_ratio(value: str | None) -> str:
     return value or ASPECT_RATIO_OPTIONS[0]
 
 
-def ui_aspect_to_vertex(value: str | None) -> str:
-    return aspect_key(value)
+def ui_aspect_to_vertex(value: str | None) -> str | None:
+    key = aspect_key(value)
+    return None if key == 'auto' else key
 
 
 def params_to_webui_text(params: GenerationParams) -> str:
@@ -248,7 +259,7 @@ def params_to_webui_text(params: GenerationParams) -> str:
         "Top P: {top_p}, Top K: {top_k}, Max output tokens: {tokens}, Search: {search}".format(
             model=params.model_name,
             size=params.image_size,
-            aspect=ui_aspect_to_vertex(params.aspect_ratio),
+            aspect=aspect_key(params.aspect_ratio),
             temp=params.temperature,
             top_p=params.top_p,
             top_k=params.top_k,

@@ -309,6 +309,9 @@ class QueueService:
         group = {
             "id": f"grp_{uuid4().hex[:16]}",
             "service_revision": service_profile['revision'] if service_profile else 'official',
+            'grsai': bool(service_profile and service_profile['protocol'] == 'grsai'),
+            'ratio_only': bool(service_profile and service_profile['protocol'] == 'grsai'
+                               and service_profile['model'] in ('gpt-image-2', 'gpt-image-2.5', 'gpt-image-2.6')),
             "service_label": (f"{service_profile.get('api_name') or service_profile['provider']} · "
                               f"{service_profile['base_url']} · {service_profile['model']}"
                               if service_profile else ('OpenAI 官方' if base_params.model_name.startswith('gpt-image-') else 'Google 官方')),

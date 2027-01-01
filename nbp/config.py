@@ -60,7 +60,7 @@ DEFAULT_MODEL_OPTIONS = [
 
 MODEL_CHOICES = [(MODEL_LABELS.get(model, model), model) for model in DEFAULT_MODEL_OPTIONS]
 
-ASPECT_RATIO_OPTIONS = [
+LEGACY_ASPECT_LABELS = [
     "16:9 横版风景 5504x3072",
     "1:1 正方形 4096x4096",
     "2:3 竖版照片 3392x5056",
@@ -77,6 +77,8 @@ ASPECT_RATIO_OPTIONS = [
     "8:1 超宽横图 12288x1536",
 ]
 
+# Persist stable ratios and descriptions only. Pixels depend on the model and tier.
+ASPECT_RATIO_OPTIONS = [label.rsplit(' ', 1)[0] for label in LEGACY_ASPECT_LABELS]
 IMAGE_SIZE_OPTIONS = ["4K", "2K", "1K"]
 
 DEFAULT_ADVANCED_CONFIG: dict[str, Any] = {

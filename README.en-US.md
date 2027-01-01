@@ -1,6 +1,6 @@
 # Nano Banana Pro Studio user guide
 
-**3.0.0** · [Home](README.md) · [中文](README.zh-CN.md) · [Release notes](docs/RELEASE.md)
+**3.0.1** · [Home](README.md) · [中文](README.zh-CN.md) · [Release notes](docs/RELEASE.md)
 
 The default FastAPI and Vue 3 workbench serves its frontend locally. Image generation and editing send prompts and selected inputs to your provider and may incur charges. Try saving a queue draft, reading PNG metadata, making a GIF or optimizing PNGs locally before using a paid API.
 

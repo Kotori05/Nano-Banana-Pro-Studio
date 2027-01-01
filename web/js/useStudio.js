@@ -20,7 +20,7 @@ export function useStudio() {
     tasks: [], queueData: { groups: [], log: "", gallery: [] }, selectedGroup: null, queueAttachments: [],
     taskAttachments: [], pngInputPath: "", pngFileName: "", pngPreviewUrl: "", pngRaw: "", pngParams: null,
     pngReferences: [], pngMissingRefs: [], pngApplyRefs: true, pngDragActive: false, pngBusy: false,
-    nowSec: Math.floor(Date.now() / 1000),
+    nowSec: Math.floor(Date.now() / 1000), mainRequest: null, snapshotReady: false,
     taskForm: { model: "gemini-nano-banana-3", prompt: "", image_size: "8K", aspect_ratio: "16:9",
       nano_banana_task: "GENERATE", nano_banana_background: "AUTO", nano_banana_thinking: "MINIMAL",
       nano_banana_search_images: false, openai_quality: "auto", openai_format: "png", openai_compression: "",
@@ -226,11 +226,12 @@ export function useStudio() {
   }
   function scheduleCost() {
     ++costSequence;
+    state.pixelPreview = '';
     if (costTimer) clearTimeout(costTimer);
     costTimer = setTimeout(refreshCost, 120);
   }
 
-  let sessionSequence = 0;
+  let sessionSequence = 0, refreshAfterSend = false, recoverSession = false;
   async function loadSession() {
     const id = state.session.id;
     if (!id || state.switching || state.loading) return;
@@ -251,6 +252,7 @@ export function useStudio() {
     ++sessionSequence;
     try {
       state.session = await api("/api/sessions", "POST");
+      state.mainRequest = null;
       state.sessionError = state.error = state.status = "";
       try { localStorage.setItem("banana-session", state.session.id); }
       catch { state.error = "浏览器未保存会话 ID，刷新后可能无法自动恢复。"; }
@@ -263,6 +265,7 @@ export function useStudio() {
   /** @param {Record<string, any>} snapshot */
   function applySnapshot(snapshot) {
     state.nowSec = Math.floor(Date.now() / 1000);
+    state.snapshotReady = Array.isArray(snapshot.tasks);
     state.tasks = snapshot.tasks || [];
     state.queueData = snapshot.queue || state.queueData;
     if (snapshot.png_optimizer) state.pngOpt = snapshot.png_optimizer;
@@ -272,15 +275,24 @@ export function useStudio() {
     const ids = state.queueData.groups.map((/** @type {any} */ group) => group.id);
     if (!ids.includes(state.selectedGroup)) state.selectedGroup = null;
     if (state.view === "queue") scheduleCost();
-    if (state.session.messages.some((/** @type {any} */ m) => m.pending)) loadSession();
+    // A changed snapshot may be followed only by keepalives. Don't lose it during a POST.
+    if (state.loading) refreshAfterSend = true;
+    else if (recoverSession || state.session.messages.some((/** @type {any} */ m) => m.pending)) {
+      recoverSession = false;
+      loadSession();
+    }
   }
   function connectEvents() {
     if (events) events.close();
     state.connection = "连接中";
+    state.snapshotReady = false;
     const source = events = new EventSource("/api/events");
     source.addEventListener("open", () => { if (events === source) state.connection = "已连接"; });
     source.addEventListener("error", () => {
-      if (events === source) state.connection = source.readyState === EventSource.CLOSED ? "已断开" : "重连中";
+      if (events !== source) return;
+      state.snapshotReady = false;
+      recoverSession = true;
+      state.connection = source.readyState === EventSource.CLOSED ? "已断开" : "重连中";
     });
     source.addEventListener("snapshot", (event) => {
       if (events !== source) return;
@@ -327,7 +339,7 @@ export function useStudio() {
       await refreshCost();
       connectEvents();
       if (!clockTimer) {
-        clockTimer = setInterval(() => { state.nowSec = Math.floor(Date.now() / 1000); }, 5000);
+        clockTimer = setInterval(() => { state.nowSec = Math.floor(Date.now() / 1000); }, 1000);
       }
     } catch (error) { state.connection = "未连接"; state.error = `无法连接本地服务，请刷新重试。${String(error)}`; }
   }
@@ -646,6 +658,44 @@ export function useStudio() {
       }
     };
   }
+  /** @param {number} seconds */
+  function elapsed(seconds) {
+    const n = Math.max(0, Math.floor(seconds));
+    return n < 60 ? `${n} 秒` : `${Math.floor(n / 60)} 分 ${n % 60} 秒`;
+  }
+  function requestProgress() {
+    const r = state.mainRequest;
+    if (!r || r.session !== state.session.id) return null;
+    const duration = elapsed((r.end ?? state.nowSec) - r.start);
+    const label = r.label || (state.nowSec <= r.start ? '正在发送' : r.background ? '等待服务端确认任务' : '等待生成结果');
+    return { label, duration, active: r.end == null, failed: r.failed };
+  }
+  /** @param {Record<string, any>} msg */
+  function jobProgress(msg) {
+    const job = state.tasks.find((/** @type {any} */ j) => j.id === msg.job);
+    const finalized = msg.pending === false && msg.status;
+    const paused = !finalized && (job ? job.paused_local || job.status === 'paused_local' : msg.paused);
+    const status = finalized || (paused ? 'paused_local' : job?.status || msg.status || 'submitted');
+    const done = ['completed','succeeded','failed','partial','cancelled','canceled','expired','incomplete','unknown','missing'].includes(status);
+    const live = !done && !paused;
+    const synced = state.snapshotReady && state.connection === '已连接' && job;
+    const start = Date.parse(job?.created_at || msg.created_at);
+    const end = live ? state.nowSec : Date.parse(job?.updated_at || msg.updated_at) / 1000;
+    const duration = Number.isFinite(start) && Number.isFinite(end) ? elapsed(end - start / 1000) : '';
+    const details = [];
+    if (duration) details.push(`${paused ? '暂停前' : '历时'} ${duration}`);
+    if (live && job?.remote_status) details.push(`远端${statusLabel(job.remote_status)}`);
+    if (job?.poll_attempts) details.push(`已查询 ${job.poll_attempts} 次`);
+    if (!done && !synced) details.push(state.connection === '已连接' ? '等待任务快照' : `SSE ${state.connection}，显示上次状态`);
+    if (live && synced) {
+      const wait = Math.ceil(job.next_check_at - state.nowSec);
+      details.push(wait > 0 ? `预计 ${elapsed(wait)}后查询` : '等待服务端更新');
+    }
+    if (paused) details.push('远端可能仍在运行并计费');
+    if (done && msg.pending) details.push('等待会话同步结果');
+    return { label: statusLabel(status), details: details.join(' · '), paused, active: Boolean(live && synced),
+      failed: done && !['completed','succeeded'].includes(status), error: msg.pending && job?.error };
+  }
   async function send() {
     if (state.mainBusy || state.loading || state.switching || !checkUploads("main")) return;
     if (!String(state.params.image_size || "").trim()) { state.error = "请先重新选择有效尺寸后再发送。"; return; }
@@ -659,6 +709,9 @@ export function useStudio() {
     const list = state.attachments, removeSent = submittedFiles(list);
     const prompt = promptRevision, mask = maskRevision;
     state.mainBusy = state.loading = true; state.error = "";
+    const session = state.session.id;
+    state.nowSec = Math.floor(Date.now() / 1000);
+    state.mainRequest = { session, start: Date.now() / 1000, background: route.mode === 'background' };
     state.status = state.includeHistory ? "已开启携带历史消息，正在发送…" : "正在发送，不携带历史消息…";
     try {
       const result = await api("/api/generate", "POST", {
@@ -667,6 +720,8 @@ export function useStudio() {
         request_mode: state.request_mode,
         ...svc.request(provider()),
       });
+      if (session !== state.session.id) return;
+      if (result.session?.id !== session) throw new Error('会话 ID 不匹配');
       state.session = result.session;
       state.sessionError = "";
       if (list === state.attachments) {
@@ -677,10 +732,31 @@ export function useStudio() {
           resetPromptHeight();
         }
       }
-      state.status = result.kind === "job" ? "后台任务已接受；可断开页面，任务仍保存在 SQLite。完成前请勿关闭服务进程。" : "生成完成";
+      state.status = '';
+      if (result.kind === 'job') {
+        state.mainRequest = null;
+        if (result.job?.id && !state.tasks.some((/** @type {any} */ j) => j.id === result.job.id)) state.tasks.unshift(result.job);
+        nextTick(() => {
+          if (session !== state.session.id || state.view !== 'chat') return;
+          const list = document.querySelector('.message-list');
+          if (list) list.scrollTop = list.scrollHeight;
+        });
+      } else Object.assign(state.mainRequest, { label: '生成完成', end: Date.now() / 1000 });
       scheduleCost();
-    } catch (error) { state.error = `请求失败：${String(error)}`; }
-    finally { state.mainBusy = state.loading = false; }
+    } catch (error) {
+      if (session !== state.session.id) return;
+      state.status = '';
+      state.error = `请求失败：${String(error)}`;
+      Object.assign(state.mainRequest, { label: '请求失败', end: Date.now() / 1000, failed: true });
+    }
+    finally {
+      state.mainBusy = state.loading = false;
+      if (refreshAfterSend && session === state.session.id) {
+        recoverSession = false;
+        loadSession();
+      }
+      refreshAfterSend = false;
+    }
   }
   async function saveMainAsQueue() {
     if (state.mainBusy || state.loading || state.switching || !checkUploads("main")) return;
@@ -1229,13 +1305,13 @@ export function useStudio() {
       }
       if (!choices.includes(form.image_size)) form.image_size = choices[0] || "1K";
     };
-    if (!aspectChoices().includes(p.aspect_ratio)) p.aspect_ratio = aspectChoices()[0];
+    reconcileAspect(p, aspectChoices());
     reconcileSize(p, p.model_name, p.nano_banana_task, sizeChoices(), "主页面");
     const q = state.queueForm;
-    if (!queueAspectChoices().includes(q.aspect_ratio)) q.aspect_ratio = queueAspectChoices()[0];
+    reconcileAspect(q, queueAspectChoices());
     reconcileSize(q, q.model, q.nano_banana_task, queueSizeChoices(), "智能队列");
     const t = state.taskForm;
-    if (!taskAspectChoices().includes(t.aspect_ratio)) t.aspect_ratio = taskAspectChoices()[0];
+    reconcileAspect(t, taskAspectChoices());
     reconcileSize(t, t.model, t.nano_banana_task, taskSizeChoices(), "Background ");
     if (!openaiQualityChoices(p.model_name).includes(p.openai_quality)) p.openai_quality = "auto";
     if (!openaiQualityChoices(q.model).includes(q.openai_quality)) q.openai_quality = "auto";
@@ -1263,6 +1339,38 @@ export function useStudio() {
   });
   watch(() => state.queueData.groups, () => { if (state.view === "queue") scheduleCost(); }, { deep: true });
 
+  /** @param {Record<string,any>} form @param {string[]} choices */
+  function reconcileAspect(form, choices) {
+    if (!choices.length || choices.includes(form.aspect_ratio)) return;
+    const key = String(form.aspect_ratio || '').split(/\s/)[0];
+    const auto = key.startsWith('自动') || key === 'auto';
+    form.aspect_ratio = choices.find(a => auto ? a.startsWith('自动') || a === 'auto' : a.split(' ')[0] === key)
+      || choices.find(a => a.startsWith('16:9')) || choices[0];
+  }
+  /** @param {Record<string,any>} form */
+  function fixedAspect(form) {
+    if (!hasNano(form.model || form.model_name)) return '';
+    if (['MASK_EDIT','UPSCALE'].includes(form.nano_banana_task)) return '跟随原图比例';
+    return normalizeNb3CustomSize(form.image_size) ? `自定义 · ${form.image_size}` : '';
+  }
+  /** @param {Record<string,any>} form */
+  function autoPixels(form) {
+    return provider(form.model || form.model_name) === 'OpenAI' && form.aspect_ratio === 'auto';
+  }
+  /** @param {Record<string,any>} form @param {string} value */
+  function aspectLabel(form, value) {
+    const model = form.model || form.model_name;
+    const fixed = fixedAspect(form);
+    if (fixed) return fixed;
+    if (value === 'auto') return '自动 · 由 GPT 决定像素和比例';
+    if (!value || value.startsWith('自动')) return '自动 · 由模型根据输入决定比例';
+    const label = value.replace(/\s+\d+[×x]\d+$/, '');
+    const profile = svc.profile(provider(model));
+    if (profile?.custom && profile.protocol === 'grsai' && (provider(model) === 'Google' ||
+        ['gpt-image-2','gpt-image-2.5','gpt-image-2.6'].includes(profile.model))) return `${label} · 由服务商定像素`;
+    const dims = state.boot?.dimensions?.[model]?.[form.image_size]?.[label.split(' ')[0]];
+    return dims ? `${label} · ${provider(model)==='Google' ? '参考 ' : ''}${dims.replace('x','×')}` : label;
+  }
   /** @param {string} model */
   function modelAspectChoices(model) {
     if (!state.boot) return [];
@@ -1272,7 +1380,12 @@ export function useStudio() {
       const [a, b] = ratio.split(":").map(Number);
       return Math.max(a, b) / Math.min(a, b) <= 3;
     });
-    return model === "gemini-nano-banana-3" ? ["自动（根据参考图）", ...list] : list;
+    if (provider(model) === 'OpenAI') return [...list, 'auto'];
+    if (['gemini-2.5-flash-image','gemini-3.1-flash-lite-image','gemini-3-pro-image','gemini-3-pro-image-preview'].includes(model)) {
+      list = list.filter((/** @type {string} */ a) => !/^(?:1:4|4:1|1:8|8:1)\b/.test(a));
+    }
+    return model === 'gemini-nano-banana-3' || state.boot.image_models?.includes(model)
+      ? ['自动（根据参考图）', ...list] : list;
   }
   /** @param {string} model @param {string} [task] @param {string} [currentSize] */
   function modelSizeChoices(model, task = "GENERATE", currentSize = "") {
@@ -1286,7 +1399,7 @@ export function useStudio() {
       if (custom && !base.includes(custom)) base.push(custom);
       return base;
     }
-    if (model === "gemini-3.1-flash-lite-image") return ["1K"];
+    if (model === 'gemini-3.1-flash-lite-image' || model === 'gemini-2.5-flash-image') return ['1K'];
     return ["1K", "2K", "4K"];
   }
   function aspectChoices() { return modelAspectChoices(p.model_name); }
@@ -1351,7 +1464,7 @@ export function useStudio() {
   }
 
   return {
-    state, init, send, newConversation, loadSession, connectEvents, upload, removeAttachment, readPng, uploadPng, dropPng, applyPng,
+    state, init, send, requestProgress, jobProgress, newConversation, loadSession, connectEvents, upload, removeAttachment, readPng, uploadPng, dropPng, applyPng,
     selectPngRefCandidate, pngReadyRefCount, pngPendingConfirmCount, formatBytes,
     hasBatchSearch, selectedBatchHasSearch, batchSearchWarning, svc, applyServiceModel,
     drop, autoGrow, attachmentList, isImageFile, applyPngToQueue, uploadMask, savePreset, loadPreset, deletePreset,
@@ -1359,7 +1472,7 @@ export function useStudio() {
     loadLastParams, loadLastParamsToQueue, loadLastParamsToTask, toggleAutoLoadLast,
     addGroup, refreshQueue, queueAction, submitGroupBatch, submitBackground, resumePending, manualQuery, stopTask, resumeStopped, resumeStoppedById,
     uploadGif, dropGif, syncGifFromFps, syncGifFromDuration, convertGif, refreshPngOpt, startPngOpt, stopPngOpt,
-    statusLabel, provider, hasNano, assetUrl, refreshCost, aspectChoices, sizeChoices,
+    statusLabel, provider, hasNano, assetUrl, refreshCost, aspectChoices, sizeChoices, aspectLabel, fixedAspect, autoPixels,
     queueAspectChoices, queueSizeChoices, taskAspectChoices, taskSizeChoices, unfinishedRemoteOptions,
     openaiQualityChoices, openaiAdvancedLocked, itemOptionSummary, itemPriceLabel, groupParamSummary, isCustomSizePattern,
     formatLocalTime, nextCheckLabel,
